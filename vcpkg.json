@@ -1,0 +1,16 @@
+{
+  "name": "flight-simulator",
+  "version-string": "1.0.0",
+  "description": "Interactive 3D Flight & Procedural Terrain Simulator using C++17 and OpenGL 3.3 Core Profile",
+  "dependencies": [
+    "glfw3",
+    {
+      "name": "glad",
+      "features": [
+        "gl-api-33"
+      ]
+    },
+    "glm",
+    "stb"
+  ]
+}

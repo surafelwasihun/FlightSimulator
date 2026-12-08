@@ -1,0 +1,39 @@
+# ---- Build output ----
+build/
+out/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+.ninja_deps
+.ninja_log
+build.ninja
+cmake_install.cmake
+*.exe
+*.dll
+*.lib
+*.exp
+*.ilk
+*.pdb
+*.obj
+*.o
+*.manifest
+
+# ---- vcpkg ----
+vcpkg_installed/
+vcpkg_installed
+
+# ---- IDE / editor ----
+.vs/
+*.vcxproj*
+*.sln
+*.user
+*.suo
+
+# ---- Local runtime state ----
+flight_settings.cfg
+
+# ---- OS cruft ----
+Thumbs.db
+desktop.ini
+.DS_Store
