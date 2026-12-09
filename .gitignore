@@ -16,22 +16,23 @@ cmake_install.cmake
 *.ilk
 *.pdb
 *.obj
+!models/*.obj
 *.o
 *.manifest
+*.log
+*.tmp
+*.temp
 
 # ---- vcpkg ----
 vcpkg_installed/
-vcpkg_installed
 
 # ---- IDE / editor ----
 .vs/
+.vscode/
 *.vcxproj*
 *.sln
 *.user
 *.suo
-
-# ---- Local runtime state ----
-flight_settings.cfg
 
 # ---- OS cruft ----
 Thumbs.db
