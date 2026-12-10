@@ -313,6 +313,12 @@ public:
                                         double worldZ,
                                         const Terrain& terrain) const;
 
+    // Nearest runway belonging to a specific airport (pass an empty code for any airport).
+    RunwayDescriptor queryNearestRunwayByAirport(double worldX,
+                                                 double worldZ,
+                                                 const Terrain& terrain,
+                                                 const std::string& airportCode) const;
+
     CityRegionTelemetry queryTelemetryAt(double worldX, double worldZ, const Terrain& terrain) const;
 
     // Self-verification & configuration helpers

@@ -31,6 +31,7 @@
 #include "MacroRegionPlan.h"
 #include "HUD.h"
 #include "IlsSystem.h"
+#include "LandingGuidance.h"
 #include "Lighting.h"
 #include "NavigationSystem.h"
 #include "PostProcess.h"
@@ -2207,6 +2208,204 @@ bool verifyIlsSystem(Terrain& terrain, City& city) {
     return true;
 }
 
+bool verifyLandingGuidance(Terrain& terrain, City& city) {
+    terrain.update(2000.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), true);
+    city.update(2000.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), terrain, 0.0f, true);
+
+    const RunwayDescriptor rw = city.queryNearestRunway(2000.0, -240.0, terrain);
+    if (!rw.valid || rw.airportCode != "HAAB") {
+        std::cerr << "[VerifyGuidance] HAAB runway query failed (valid=" << rw.valid
+                  << ", code=\"" << rw.airportCode << "\", designator=\""
+                  << rw.designator << "\").\n";
+        return false;
+    }
+    const float rwY = rw.surfaceY;
+    const double thr07 = rw.centerX - static_cast<double>(rw.halfLength);
+    const double thr25 = rw.valid ? (rw.centerX + static_cast<double>(rw.halfLength)) : 2790.0;
+    const float tanGs = std::tan(glm::radians(3.0f));
+    const float pathHeight5km = rwY + 15.0f + 5000.0f * tanGs;
+
+    auto approx = [](float a, float b, float tol) { return std::abs(a - b) <= tol; };
+    auto setProbe = [](Aircraft& probe, double x, double y, double z, float headingDeg) {
+        probe.setPosition(glm::dvec3(x, y, z));
+        probe.setOrientation(glm::angleAxis(-glm::radians(headingDeg), glm::vec3(0.0f, 1.0f, 0.0f)));
+        probe.setSpeed(75.0f, true);
+        probe.setGearDown(true, true);
+    };
+
+    LandingGuidanceSystem guide;
+    Aircraft probe;
+
+    // 1. HAAB 07R final, 5 km out, wind 090/5 kt -> wind selects 07R (eastbound)
+    setProbe(probe, thr07 - 5000.0, pathHeight5km, -240.0, 90.0f);
+    guide.update(probe, terrain, city, 90.0f, 5.0f);
+    {
+        const LandingGuidanceTelemetry& g = guide.getTelemetry();
+        if (!g.active || !g.nearHaab || !g.lowEnough || !g.onApproachSide ||
+            g.runwayDesignator != "07R" || !g.directionCorrect || !g.cuesValid ||
+            !g.headingAligned || !g.centerlineAligned || !g.aligned || !g.onGlideslope ||
+            !g.windSelected || g.selectionReason.rfind("WIND", 0) != 0 ||
+            !approx(g.runwayHeadingDeg, 90.0f, 1.0f) ||
+            !approx(g.bearingToThresholdDeg, 90.0f, 1.0f) ||
+            !approx(g.distanceToThresholdM, 5000.0f, 60.0f) ||
+            !approx(g.headingDifferenceDeg, 0.0f, 1.0f) ||
+            !approx(g.centerlineDeviationM, 0.0f, 2.0f)) {
+            std::cerr << "[VerifyGuidance] Aligned 07R wind-selected final check failed (rwy="
+                      << g.runwayDesignator << ", code=" << g.airportCode
+                      << ", status=" << g.statusLabel
+                      << ", reason=" << g.selectionReason
+                      << ", active=" << g.active << ", dir=" << g.directionCorrect
+                      << ", hdg=" << g.headingDifferenceDeg << ", cl=" << g.centerlineDeviationM
+                      << ", dist=" << g.distanceToThresholdM << ", gs=" << g.glideDeviationM
+                      << ").\n";
+            return false;
+        }
+    }
+
+    // 2. Opposite landing direction: HAAB 25L final, 5 km out, wind 270/5 kt -> 25L (westbound)
+    setProbe(probe, thr25 + 5000.0, pathHeight5km, -240.0, 270.0f);
+    guide.update(probe, terrain, city, 270.0f, 5.0f);
+    {
+        const LandingGuidanceTelemetry& g = guide.getTelemetry();
+        if (!g.active || g.runwayDesignator != "25L" || !g.directionCorrect || !g.cuesValid ||
+            !g.aligned || !g.onGlideslope ||
+            !approx(g.runwayHeadingDeg, 270.0f, 1.0f) ||
+            !approx(g.bearingToThresholdDeg, 270.0f, 1.0f) ||
+            !approx(g.distanceToThresholdM, 5000.0f, 60.0f) ||
+            !approx(g.headingDifferenceDeg, 0.0f, 1.0f)) {
+            std::cerr << "[VerifyGuidance] Aligned 25L wind-selected final check failed (rwy="
+                      << g.runwayDesignator << ", hdg=" << g.headingDifferenceDeg
+                      << ", dist=" << g.distanceToThresholdM << ").\n";
+            return false;
+        }
+    }
+
+    // 3. Too high on the same 07R final: actual altitude is well above the 3.0 deg path
+    setProbe(probe, thr07 - 5000.0, rwY + 600.0, -240.0, 90.0f);
+    guide.update(probe, terrain, city, 90.0f, 5.0f);
+    {
+        const LandingGuidanceTelemetry& g = guide.getTelemetry();
+        if (!g.active || !g.cuesValid || !g.aligned || !g.tooHigh || g.tooLow ||
+            g.onGlideslope || g.glideDeviationM <= g.glideToleranceM ||
+            g.statusLabel != "FINAL - TOO HIGH") {
+            std::cerr << "[VerifyGuidance] Too-high glideslope check failed (dev="
+                      << g.glideDeviationM << ", tol=" << g.glideToleranceM
+                      << ", status=" << g.statusLabel << ").\n";
+            return false;
+        }
+    }
+
+    // 4. Too low on the same 07R final: actual altitude is well below the 3.0 deg path
+    setProbe(probe, thr07 - 5000.0, rwY + 60.0, -240.0, 90.0f);
+    guide.update(probe, terrain, city, 90.0f, 5.0f);
+    {
+        const LandingGuidanceTelemetry& g = guide.getTelemetry();
+        if (!g.active || !g.cuesValid || !g.aligned || !g.tooLow || g.tooHigh ||
+            g.onGlideslope || g.glideDeviationM >= -g.glideToleranceM ||
+            g.statusLabel != "FINAL - TOO LOW") {
+            std::cerr << "[VerifyGuidance] Too-low glideslope check failed (dev="
+                      << g.glideDeviationM << ", tol=" << g.glideToleranceM
+                      << ", status=" << g.statusLabel << ").\n";
+            return false;
+        }
+    }
+
+    // 5. Misaligned right of centerline with 15 deg heading error
+    setProbe(probe, thr07 - 5000.0, pathHeight5km, -160.0, 105.0f);
+    guide.update(probe, terrain, city, 90.0f, 5.0f);
+    {
+        const LandingGuidanceTelemetry& g = guide.getTelemetry();
+        if (!g.active || !g.cuesValid || g.aligned || g.centerlineAligned || g.headingAligned ||
+            !(g.centerlineDeviationM > 70.0f) || !(g.headingDifferenceDeg < -10.0f) ||
+            g.statusLabel.find("FINAL") == std::string::npos) {
+            std::cerr << "[VerifyGuidance] Misaligned final check failed (cl="
+                      << g.centerlineDeviationM << ", hdg=" << g.headingDifferenceDeg
+                      << ", cues=" << g.cuesValid << ", aligned=" << g.aligned << ").\n";
+            return false;
+        }
+    }
+
+    // 6. Wrong-direction approach on the 07R final side -> cues must be inhibited
+    setProbe(probe, thr07 - 5000.0, pathHeight5km, -240.0, 270.0f);
+    guide.update(probe, terrain, city, 90.0f, 5.0f);
+    {
+        const LandingGuidanceTelemetry& g = guide.getTelemetry();
+        if (!g.active || !g.onApproachSide || !g.wrongDirection || g.directionCorrect ||
+            g.cuesValid || g.centerlineValid || g.glideslopeValid ||
+            g.statusLabel.find("WRONG DIRECTION") == std::string::npos) {
+            std::cerr << "[VerifyGuidance] Wrong-direction inhibition check failed (dir="
+                      << g.directionCorrect << ", cues=" << g.cuesValid
+                      << ", status=" << g.statusLabel << ").\n";
+            return false;
+        }
+    }
+
+    // 7. Behind/past the selected threshold -> no misleading localizer or glideslope cues
+    setProbe(probe, thr25 + 5000.0, pathHeight5km, -240.0, 270.0f);
+    guide.update(probe, terrain, city, 90.0f, 5.0f);
+    {
+        const LandingGuidanceTelemetry& g = guide.getTelemetry();
+        if (!g.active || !g.pastThreshold || g.cuesValid || g.centerlineValid || g.glideslopeValid ||
+            g.statusLabel.find("PAST THRESHOLD") == std::string::npos) {
+            std::cerr << "[VerifyGuidance] Past-threshold cue inhibition check failed (past="
+                      << g.pastThreshold << ", cues=" << g.cuesValid
+                      << ", status=" << g.statusLabel << ").\n";
+            return false;
+        }
+    }
+
+    // 8. High-altitude gate: near HAAB but far above the approach envelope -> inactive
+    setProbe(probe, thr07 - 5000.0, rwY + 2000.0, -240.0, 90.0f);
+    guide.update(probe, terrain, city, 90.0f, 5.0f);
+    {
+        const LandingGuidanceTelemetry& g = guide.getTelemetry();
+        if (g.active || !g.nearHaab || g.lowEnough || g.statusLabel != "HIGH ALTITUDE") {
+            std::cerr << "[VerifyGuidance] High-altitude activation gate failed.\n";
+            return false;
+        }
+    }
+
+    // 9. Far from HAAB -> guidance disappears entirely
+    setProbe(probe, thr07 - 40000.0, rwY + 300.0, -240.0, 90.0f);
+    guide.update(probe, terrain, city, 90.0f, 5.0f);
+    {
+        const LandingGuidanceTelemetry& g = guide.getTelemetry();
+        if (g.active || g.nearHaab || g.statusLabel != "OUT OF RANGE") {
+            std::cerr << "[VerifyGuidance] Out-of-range activation gate failed.\n";
+            return false;
+        }
+    }
+
+    // 10. Calm-wind fallback uses pilot heading/approach side and says so
+    setProbe(probe, thr07 - 5000.0, pathHeight5km, -240.0, 90.0f);
+    guide.update(probe, terrain, city, 0.0f, 0.0f);
+    {
+        const LandingGuidanceTelemetry& g = guide.getTelemetry();
+        if (!g.active || g.runwayDesignator != "07R" || g.windSelected ||
+            g.selectionReason.find("CALM WIND") == std::string::npos) {
+            std::cerr << "[VerifyGuidance] Calm-wind fallback selection failed (rwy="
+                      << g.runwayDesignator << ", reason=" << g.selectionReason << ").\n";
+            return false;
+        }
+    }
+
+    // 11. Configurable approach radius really gates activation
+    LandingGuidanceConfig tightCfg;
+    tightCfg.activationRadiusM = 1000.0f;
+    guide.setConfig(tightCfg);
+    guide.update(probe, terrain, city, 0.0f, 0.0f);
+    if (guide.getTelemetry().active) {
+        std::cerr << "[VerifyGuidance] Configurable approach radius was not applied.\n";
+        return false;
+    }
+
+    std::cout << "[INFO] Landing Guidance verification passed (wind runway selection 07R/25L, "
+              << "aligned/misaligned finals, too-high/too-low/on glideslope, wrong-direction "
+              << "and past-threshold cue inhibition, actual-runway-elevation glideslope, "
+              << "high-altitude/out-of-range gates, calm-wind fallback, and configurable radius).\n";
+    return true;
+}
+
 bool verifyGpwsSystem(Terrain& terrain, City& city) {
     // 1. Verify all 7 spoken EGPWS WAV voice buffers load cleanly, mix without cutoff, and respect priority
     {
@@ -2468,6 +2667,12 @@ int main(int argc, char* argv[]) {
     bool hasBeaconLightOverride = false, beaconLightOverride = true;
     bool hasParkBrakeOverride = false, parkBrakeOverride = false;
     float customBrakeCmd = -1.0f;
+    bool hasWindOverride = false;
+    float windDirOverride = 0.0f;
+    float windSpeedOverride = 0.0f;
+    float guidanceRadiusOverride = -1.0f;
+    float guidanceMaxAltOverride = -1.0f;
+    bool printGuidanceTelemetry = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -2479,6 +2684,16 @@ int main(int argc, char* argv[]) {
             startCockpit = (std::string(argv[++i]) == "cockpit");
         } else if (arg == "--far-test") {
             startFarWorld = true;
+        } else if (arg == "--wind" && i + 2 < argc) {
+            hasWindOverride = true;
+            windDirOverride = static_cast<float>(std::atof(argv[++i]));
+            windSpeedOverride = std::max(0.0f, static_cast<float>(std::atof(argv[++i])));
+        } else if (arg == "--guidance-radius" && i + 1 < argc) {
+            guidanceRadiusOverride = static_cast<float>(std::atof(argv[++i]));
+        } else if (arg == "--guidance-max-alt" && i + 1 < argc) {
+            guidanceMaxAltOverride = static_cast<float>(std::atof(argv[++i]));
+        } else if (arg == "--print-guidance") {
+            printGuidanceTelemetry = true;
         } else if (arg == "--time" && i + 1 < argc) {
             startTimeHours = static_cast<float>(std::atof(argv[++i]));
         } else if (arg == "--weather" && i + 1 < argc) {
@@ -2695,8 +2910,9 @@ int main(int argc, char* argv[]) {
         !verifyCitySystem(city, terrain) || !verifyCrashAndDamageSystem(terrain, city) ||
         !verifyAircraftControlsAndSurfaces(terrain, city) || !verifyCockpitSystemsAndInstruments() ||
         !verifyAudioEngine() || !verifyEngineAndFuel(terrain, city) || !verifyAutopilot() ||
-        !verifyGpsNavigation(terrain, city) || !verifyIlsSystem(terrain, city) || !verifyGpwsSystem(terrain, city)) {
-        std::cerr << "[ERROR] Physics/terrain/city/crash/controls/cockpit/audio/engine/autopilot/GPS/ILS/GPWS self-verification failed!\n";
+        !verifyGpsNavigation(terrain, city) || !verifyIlsSystem(terrain, city) ||
+        !verifyLandingGuidance(terrain, city) || !verifyGpwsSystem(terrain, city)) {
+        std::cerr << "[ERROR] Physics/terrain/city/crash/controls/cockpit/audio/engine/autopilot/GPS/ILS/guidance/GPWS self-verification failed!\n";
         glfwDestroyWindow(window);
         glfwTerminate();
         return EXIT_FAILURE;
@@ -2898,6 +3114,9 @@ int main(int argc, char* argv[]) {
         weather.setWeather(startWeather, true);
     }
     weather.setAutoMode(autoWeatherStart);
+    if (hasWindOverride) {
+        weather.setWindOverride(windDirOverride, windSpeedOverride);
+    }
 
     std::cout << "[INFO] 6-DOF, infinite chunks, boundary collision, and weather self-tests passed ("
               << terrain.getLoadedChunkCount() << " chunks, "
@@ -2974,7 +3193,24 @@ int main(int argc, char* argv[]) {
 
     IlsSystem ilsSystem;
     ilsSystem.setPreset(startIlsPreset);
-    ilsSystem.update(aircraft, terrain, city, static_cast<float>(aircraft.getPosition().y) - terrain.getHeightAt(aircraft.getWorldPosition().x, aircraft.getWorldPosition().z));
+
+    LandingGuidanceSystem landingGuidance;
+    {
+        LandingGuidanceConfig guidanceCfg;
+        if (guidanceRadiusOverride > 0.0f) {
+            guidanceCfg.activationRadiusM = guidanceRadiusOverride;
+        }
+        if (guidanceMaxAltOverride > 0.0f) {
+            guidanceCfg.maxHeightAboveRunwayM = guidanceMaxAltOverride;
+        }
+        landingGuidance.setConfig(guidanceCfg);
+    }
+
+    const WeatherParams& initialWx = weather.getCurrentParams();
+    ilsSystem.update(aircraft, terrain, city,
+                     static_cast<float>(aircraft.getPosition().y) - terrain.getHeightAt(aircraft.getWorldPosition().x, aircraft.getWorldPosition().z),
+                     initialWx.windDirectionDeg, initialWx.windSpeedMps);
+    landingGuidance.update(aircraft, terrain, city, initialWx.windDirectionDeg, initialWx.windSpeedMps);
 
     Autopilot autopilot;
     autopilot.reset(aircraft);
@@ -3095,6 +3331,7 @@ int main(int argc, char* argv[]) {
         navSystem.initializeDefaultRoute(terrain, city);
         navSystem.update(aircraft, terrain, city, 0.0f);
         ilsSystem.reset();
+        landingGuidance.reset();
         autopilot.reset(aircraft);
         camera.snapToAircraft(aircraft);
         crashedUiFlag = false;
@@ -3133,6 +3370,7 @@ int main(int argc, char* argv[]) {
     double lastTime = glfwGetTime();
     float smoothedFps = 60.0f;
     int frameCount = 0;
+    bool guidanceTelemetryPrinted = false;
 
     while (!glfwWindowShouldClose(window)) {
         const double currentTime = glfwGetTime();
@@ -3584,7 +3822,32 @@ int main(int argc, char* argv[]) {
         if (navSystem.getTelemetry().autoSequenced) {
             damageSystem.setStatusBanner("GPS WPT SEQUENCED -> " + navSystem.getTelemetry().sequencedToId, 2.2f);
         }
-        ilsSystem.update(aircraft, terrain, city, lastAglForAp);
+        const WeatherParams& wx = weather.getCurrentParams();
+        landingGuidance.update(aircraft, terrain, city, wx.windDirectionDeg, wx.windSpeedMps);
+        ilsSystem.update(aircraft, terrain, city, lastAglForAp, wx.windDirectionDeg, wx.windSpeedMps);
+
+        if (printGuidanceTelemetry && !guidanceTelemetryPrinted &&
+            (maxVerifyFrames <= 0 || frameCount + 1 >= maxVerifyFrames)) {
+            const LandingGuidanceTelemetry& g = landingGuidance.getTelemetry();
+            std::cout << "[GUIDANCE] active=" << g.active
+                      << " status=\"" << g.statusLabel << "\""
+                      << " rwy=" << g.runwayDesignator
+                      << " reason=\"" << g.selectionReason << "\""
+                      << " distM=" << g.distanceToThresholdM
+                      << " bearingDeg=" << g.bearingToThresholdDeg
+                      << " reqHdg=" << g.runwayHeadingDeg
+                      << " curHdg=" << g.currentHeadingDeg
+                      << " deltaHdg=" << g.headingDifferenceDeg
+                      << " clM=" << g.centerlineDeviationM
+                      << " heightM=" << g.heightAboveRunwayM
+                      << " gsDevM=" << g.glideDeviationM
+                      << " directionCorrect=" << g.directionCorrect
+                      << " cuesValid=" << g.cuesValid
+                      << " aligned=" << g.aligned
+                      << " onGs=" << g.onGlideslope
+                      << "\n";
+            guidanceTelemetryPrinted = true;
+        }
 
         FlightControlInput input = pollFlightInput(window, notCrashed && !settingsMenuOpen);
         if (maxVerifyFrames > 0) {
@@ -3623,7 +3886,6 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        const WeatherParams& wx = weather.getCurrentParams();
         FlightDamageModifiers dmgMods = gfxSettings.crashMode
             ? damageSystem.getFlightModifiers()
             : FlightDamageModifiers{};
@@ -4242,6 +4504,7 @@ int main(int argc, char* argv[]) {
         telemetry.apState = autopilot.getState();
         telemetry.gpsTel = navSystem.getTelemetry();
         telemetry.ilsTel = ilsSystem.getTelemetry();
+        telemetry.landingGuidance = landingGuidance.getTelemetry();
         telemetry.extLights = aircraft.getExteriorLights();
         telemetry.parkingBrake = aircraft.isParkingBrakeEngaged();
         telemetry.brakePressure01 = aircraft.getBrakePressure01();

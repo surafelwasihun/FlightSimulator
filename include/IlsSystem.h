@@ -44,7 +44,12 @@ public:
     int getPreset() const { return m_presetIdx; }
     static const char* getPresetLabel(int idx);
 
-    void update(const Aircraft& aircraft, const Terrain& terrain, const City& city, float aglAltitudeM);
+    void update(const Aircraft& aircraft,
+                const Terrain& terrain,
+                const City& city,
+                float aglAltitudeM,
+                float windDirectionDeg = 0.0f,
+                float windSpeedMps = 0.0f);
 
     const IlsTelemetry& getTelemetry() const { return m_telemetry; }
     ApGuidanceSignals buildIlsGuidance() const;

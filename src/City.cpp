@@ -6058,10 +6058,20 @@ SurfaceType City::classifySurfaceAt(double worldX,
 RunwayDescriptor City::queryNearestRunway(double worldX,
                                           double worldZ,
                                           const Terrain& terrain) const {
+    return queryNearestRunwayByAirport(worldX, worldZ, terrain, std::string());
+}
+
+RunwayDescriptor City::queryNearestRunwayByAirport(double worldX,
+                                                   double worldZ,
+                                                   const Terrain& terrain,
+                                                   const std::string& airportCode) const {
     RunwayDescriptor best;
     double bestEdgeDistSq = std::numeric_limits<double>::max();
 
     auto considerRunway = [&](const RunwayDescriptor& rw) {
+        if (!airportCode.empty() && rw.airportCode != airportCode) {
+            return;
+        }
         // Compute shortest distance from point to oriented runway rectangle
         const double dx = worldX - rw.centerX;
         const double dz = worldZ - rw.centerZ;

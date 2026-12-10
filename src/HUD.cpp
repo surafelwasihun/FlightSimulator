@@ -413,6 +413,216 @@ HudCrashAction HUD::hitTestCrashOverlay(double mouseX, double mouseY, int screen
     return HudCrashAction::None;
 }
 
+void HUD::renderLandingGuidancePanel(const LandingGuidanceTelemetry& g,
+                                     int screenWidth, int screenHeight, bool placeTop) {
+    if (!g.active || screenWidth <= 0 || screenHeight <= 0) {
+        return;
+    }
+
+    const float W = static_cast<float>(screenWidth);
+    const float H = static_cast<float>(screenHeight);
+    const float cx = W * 0.5f;
+    const float panelW = std::min(660.0f, W - 40.0f);
+    const float panelH = 174.0f;
+    const float x = cx - panelW * 0.5f;
+    const float y = placeTop ? 130.0f : std::max(118.0f, H - panelH - 84.0f);
+
+    const glm::vec4 hudGreen(0.32f, 0.98f, 0.56f, 0.95f);
+    const glm::vec4 hudDim(0.32f, 0.98f, 0.56f, 0.58f);
+    const glm::vec4 hudCyan(0.45f, 0.88f, 1.00f, 0.96f);
+    const glm::vec4 panelBg(0.02f, 0.07f, 0.11f, 0.84f);
+    const glm::vec4 warnAmber(1.00f, 0.72f, 0.18f, 0.96f);
+    const glm::vec4 alertRed(1.00f, 0.24f, 0.22f, 0.98f);
+
+    const bool cuesInhibited = !g.cuesValid;
+    glm::vec4 borderCol = hudCyan;
+    if (g.wrongDirection || g.pastThreshold || cuesInhibited) {
+        borderCol = alertRed;
+    } else if (g.aligned && g.onGlideslope) {
+        borderCol = hudGreen;
+    } else {
+        borderCol = warnAmber;
+    }
+
+    addRect(x, y, panelW, panelH, panelBg);
+    addRectOutline(x, y, panelW, panelH, 1.8f, borderCol);
+
+    char buf[160];
+    addText("LANDING GUIDANCE", x + 16.0f, y + 8.0f, 0.66f, hudCyan);
+
+    std::string selection = "AUTO " + g.runwayDesignator;
+    if (!g.selectionReason.empty()) {
+        selection += " | " + g.selectionReason;
+    }
+    const float selScale = 0.56f;
+    const float selW = measureTextWidth(selection, selScale);
+    addText(selection, x + panelW - selW - 16.0f, y + 10.0f, selScale,
+            g.windSelected ? hudGreen : hudCyan);
+
+    std::snprintf(buf, sizeof(buf), "HAAB  RWY %s", g.runwayDesignator.c_str());
+    addText(buf, x + 16.0f, y + 25.0f, 0.94f, hudCyan);
+
+    const glm::vec4 statusCol = (g.wrongDirection || g.pastThreshold || cuesInhibited)
+        ? alertRed
+        : ((g.aligned && g.onGlideslope) ? hudGreen : warnAmber);
+    addText(g.statusLabel, x + 16.0f, y + 50.0f, 0.74f, statusCol);
+
+    addLine(x + 12.0f, y + 74.0f, x + panelW - 12.0f, y + 74.0f, 1.0f, hudDim);
+
+    // Direction arrow: points toward the recommended correction, not a control command.
+    const float arrowBoxX = x + 14.0f;
+    const float arrowBoxY = y + 84.0f;
+    const float arrowBoxW = 52.0f;
+    const float arrowBoxH = 64.0f;
+    addRect(arrowBoxX, arrowBoxY, arrowBoxW, arrowBoxH, glm::vec4(0.04f, 0.11f, 0.16f, 0.58f));
+    addRectOutline(arrowBoxX, arrowBoxY, arrowBoxW, arrowBoxH, 1.0f, hudDim);
+
+    const float ax = arrowBoxX + arrowBoxW * 0.5f;
+    const float ay = arrowBoxY + 27.0f;
+    auto drawArrow = [&](float angleDeg, float length, const glm::vec4& color) {
+        const float a = glm::radians(angleDeg);
+        const float dx = std::sin(a);
+        const float dy = -std::cos(a);
+        const float tipX = ax + dx * length;
+        const float tipY = ay + dy * length;
+        const float tailX = ax - dx * length * 0.62f;
+        const float tailY = ay - dy * length * 0.62f;
+        addLine(tailX, tailY, tipX, tipY, 2.2f, color);
+        for (float side : { -1.0f, 1.0f }) {
+            const float headA = a + glm::radians(150.0f * side);
+            addLine(tipX, tipY,
+                    tipX + std::sin(headA) * 8.0f,
+                    tipY - std::cos(headA) * 8.0f,
+                    2.2f, color);
+        }
+    };
+
+    std::string arrowLabel;
+    if (cuesInhibited) {
+        addLine(ax - 10.0f, ay - 10.0f, ax + 10.0f, ay + 10.0f, 2.2f, alertRed);
+        addLine(ax - 10.0f, ay + 10.0f, ax + 10.0f, ay - 10.0f, 2.2f, alertRed);
+        arrowLabel = "NO CUES";
+    } else {
+        float turnHint = g.headingDifferenceDeg;
+        if (std::abs(turnHint) < 3.0f && !g.centerlineAligned) {
+            turnHint = (g.centerlineDeviationM > 0.0f) ? -24.0f : 24.0f;
+        }
+        const float angle = std::clamp(turnHint, -60.0f, 60.0f);
+        drawArrow(angle, 16.0f, g.centerlineAligned && std::abs(turnHint) <= 5.0f ? hudGreen : warnAmber);
+        if (turnHint < -5.0f) arrowLabel = "TURN L";
+        else if (turnHint > 5.0f) arrowLabel = "TURN R";
+        else arrowLabel = "HOLD";
+    }
+    addTextCentered(arrowLabel, ax, arrowBoxY + 48.0f, 0.52f,
+                    cuesInhibited ? alertRed : hudCyan);
+
+    const int deltaDeg = static_cast<int>(std::round(g.headingDifferenceDeg));
+    const char deltaSide = (std::abs(g.headingDifferenceDeg) < 0.5f)
+        ? ' '
+        : ((g.headingDifferenceDeg > 0.0f) ? 'R' : 'L');
+    std::snprintf(buf, sizeof(buf),
+                  "BRG %03.0f | THR %4.1f KM | REQ %03.0f | CUR %03.0f | DELTA %+03d%c",
+                  g.bearingToThresholdDeg,
+                  g.distanceToThresholdM / 1000.0f,
+                  g.runwayHeadingDeg,
+                  g.currentHeadingDeg,
+                  deltaDeg,
+                  deltaSide);
+    addText(buf, x + 76.0f, y + 82.0f, 0.60f, hudCyan);
+
+    if (cuesInhibited) {
+        std::snprintf(buf, sizeof(buf),
+                      "RWY ELEV %3.0f M | HGT %4.0f M | REQ VS --",
+                      g.runwayElevationM,
+                      g.heightAboveRunwayM);
+    } else {
+        std::snprintf(buf, sizeof(buf),
+                      "RWY ELEV %3.0f M | HGT %4.0f M | REQ VS %+4.0f FPM",
+                      g.runwayElevationM,
+                      g.heightAboveRunwayM,
+                      g.requiredDescentFpm);
+    }
+    addText(buf, x + 76.0f, y + 103.0f, 0.57f, hudDim);
+
+    if (cuesInhibited) {
+        addText("APPROACH CUES INHIBITED - NO LOCALIZER / GLIDESLOPE", x + 76.0f, y + 126.0f,
+                0.68f, alertRed);
+        addText(g.pastThreshold ? "BEHIND SELECTED THRESHOLD" : "TURN TO THE REQUIRED HEADING",
+                x + 76.0f, y + 147.0f, 0.58f, warnAmber);
+        return;
+    }
+
+    // Localizer scale
+    const float barX = x + 118.0f;
+    const float barW = std::max(160.0f, std::min(280.0f, panelW - 390.0f));
+    const float barY = y + 133.0f;
+    const float barCenter = barX + barW * 0.5f;
+    const float rangeM = std::max(60.0f, g.runwayHalfWidthM * 2.5f);
+
+    addText("CL", x + 76.0f, y + 124.0f, 0.56f, hudDim);
+    addLine(barX, barY, barX + barW, barY, 1.2f, hudDim);
+    addLine(barCenter, barY - 5.0f, barCenter, barY + 5.0f, 1.6f, hudCyan);
+    addLine(barX, barY - 3.0f, barX, barY + 3.0f, 1.2f, hudDim);
+    addLine(barX + barW, barY - 3.0f, barX + barW, barY + 3.0f, 1.2f, hudDim);
+    addText("L", barX - 10.0f, barY - 7.0f, 0.50f, hudDim);
+    addText("R", barX + barW + 4.0f, barY - 7.0f, 0.50f, hudDim);
+
+    const float markerNorm = glm::clamp(g.centerlineDeviationM / rangeM, -1.0f, 1.0f);
+    const float markerX = barCenter + markerNorm * barW * 0.5f;
+    const glm::vec4 clCol = g.centerlineAligned ? hudGreen
+        : (std::abs(g.centerlineDeviationM) > g.runwayHalfWidthM ? alertRed : warnAmber);
+    addRect(markerX - 2.0f, barY - 9.0f, 4.0f, 18.0f, clCol);
+    addLine(markerX, barY - 12.0f, markerX, barY - 9.0f, 2.0f, clCol);
+
+    if (std::abs(g.centerlineDeviationM) < 1.0f) {
+        std::snprintf(buf, sizeof(buf), "ON CL");
+    } else {
+        std::snprintf(buf, sizeof(buf), "%c%3.0f M",
+                      (g.centerlineDeviationM >= 0.0f) ? 'R' : 'L',
+                      std::abs(g.centerlineDeviationM));
+    }
+    addText(buf, barX + barW + 18.0f, y + 124.0f, 0.58f, clCol);
+
+    // Vertical glideslope scale
+    const float gsX = x + panelW - 74.0f;
+    const float gsW = 10.0f;
+    const float gsTop = y + 104.0f;
+    const float gsH = 48.0f;
+    const float gsCenterY = gsTop + gsH * 0.5f;
+    addText("G/S", gsX - 2.0f, y + 88.0f, 0.56f, hudDim);
+    addRect(gsX, gsTop, gsW, gsH, glm::vec4(0.04f, 0.11f, 0.16f, 0.62f));
+    addRectOutline(gsX, gsTop, gsW, gsH, 1.0f, hudDim);
+    addLine(gsX - 4.0f, gsCenterY, gsX + gsW + 4.0f, gsCenterY, 1.2f, hudCyan);
+    addText("HI", gsX + 15.0f, gsTop - 2.0f, 0.48f, hudDim);
+    addText("LO", gsX + 15.0f, gsTop + gsH - 7.0f, 0.48f, hudDim);
+
+    const float gsTol = std::max(1.0f, g.glideToleranceM);
+    const float gsNorm = glm::clamp(g.glideDeviationM / (gsTol * 2.0f), -1.0f, 1.0f);
+    const float gsMarkerY = gsCenterY - gsNorm * gsH * 0.5f;
+    const glm::vec4 gsCol = g.onGlideslope ? hudGreen : warnAmber;
+    addRect(gsX - 3.0f, gsMarkerY - 2.0f, gsW + 6.0f, 4.0f, gsCol);
+
+    std::string alignText;
+    if (g.centerlineAligned) {
+        alignText = "ON CENTERLINE";
+    } else {
+        std::snprintf(buf, sizeof(buf), "%s OF CENTERLINE %3.0f M",
+                      (g.centerlineDeviationM >= 0.0f) ? "RIGHT" : "LEFT",
+                      std::abs(g.centerlineDeviationM));
+        alignText = buf;
+    }
+
+    std::string gsText = g.onGlideslope ? "ON GLIDESLOPE"
+        : (g.tooHigh ? "TOO HIGH" : "TOO LOW");
+    std::snprintf(buf, sizeof(buf), "%s  |  %s  |  %s",
+                  alignText.c_str(),
+                  gsText.c_str(),
+                  g.directionCorrect ? "CORRECT APPROACH DIRECTION" : "WRONG APPROACH DIRECTION");
+    const glm::vec4 footerCol = (g.aligned && g.onGlideslope) ? hudGreen
+        : ((g.tooLow || !g.directionCorrect) ? alertRed : warnAmber);
+    addText(buf, x + 76.0f, y + 154.0f, 0.58f, footerCol);
+}
+
 void HUD::render(int screenWidth, int screenHeight, const HudTelemetry& data, float timeSeconds) {
     if (m_vao == 0 || !m_hudShader.isValid() || screenWidth <= 0 || screenHeight <= 0) {
         return;
@@ -894,7 +1104,14 @@ void HUD::render(int screenWidth, int screenHeight, const HudTelemetry& data, fl
                 addTextCentered(data.damageStatusBanner, cx, by + 4.0f, 0.74f, bCol);
             }
 
-            if (data.approach.runwayDetected && !data.settingsMenuOpen) {
+            const bool guidanceCardMatchesRunway = data.landingGuidance.active &&
+                (data.approach.airportCode == data.landingGuidance.airportCode) &&
+                (data.approach.runwayDesignator == data.landingGuidance.runwayPairDesignator);
+            const bool cockpitMinimalHud = data.cockpitView && !data.showCockpitHudOverlay;
+            const bool suppressApproachCard = data.landingGuidance.active &&
+                (cockpitMinimalHud || data.landingGuidance.wrongDirection ||
+                 data.landingGuidance.pastThreshold || !guidanceCardMatchesRunway);
+            if (data.approach.runwayDetected && !data.settingsMenuOpen && !suppressApproachCard) {
                 const RunwayApproachState& ap = data.approach;
                 const IlsTelemetry& ils = data.ilsTel;
                 const bool showIls = ils.hasSignal;
@@ -997,6 +1214,14 @@ void HUD::render(int screenWidth, int screenHeight, const HudTelemetry& data, fl
         addRectOutline(bx, wxY, wxW, wxH, isSelected ? 1.8f : 1.0f, isSelected ? hudCyan : hudDim);
         addTextCentered(kBtnLabels[i], bx + wxW * 0.5f, wxY + 5.0f, btnLabelScale, isSelected ? hudCyan : hudGreen);
     }
+    }
+
+    // ------------------------------------------------------------------------
+    // 7B. Automatic HAAB Landing Guidance (available in chase and cockpit views)
+    // ------------------------------------------------------------------------
+    if (!data.settingsMenuOpen && !data.crashed) {
+        const bool cockpitMinimalHud = data.cockpitView && !data.showCockpitHudOverlay;
+        renderLandingGuidancePanel(data.landingGuidance, screenWidth, screenHeight, cockpitMinimalHud);
     }
 
     // ------------------------------------------------------------------------

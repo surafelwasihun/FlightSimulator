@@ -59,6 +59,7 @@ set(SOURCES
     src/Autopilot.cpp
     src/NavigationSystem.cpp
     src/IlsSystem.cpp
+    src/LandingGuidance.cpp
     src/FlightAudit.cpp
     src/HUD.cpp
 )
