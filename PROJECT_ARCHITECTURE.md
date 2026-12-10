@@ -10,16 +10,14 @@
 > reading code, not from a fresh run. Items that could not be confirmed statically are marked
 > **UNVERIFIED**.
 >
-> **Inspection coverage:** 23 `.cpp` files (25,828 lines), 25 headers (3,359 lines) and
+> **Inspection coverage:** 22 `.cpp` files (25,097 lines), 24 headers (3,236 lines) and
 > 26 GLSL stages (2,542 lines). All headers were read in full, `main.cpp` was read in full, and
 > every other implementation was read in the ranges relevant to its public contract and the
 > frame loop. Shader inspection covered uniforms/logic heads plus the complete `post.frag`;
 > per-pixel bodies of the largest shaders (`city.frag`, `terrain.frag`, `skybox.frag`) were
 > sampled rather than read line-by-line.
 >
-> Generated: 2026-12-09, re-verified against the working tree on 2026-12-10 after the
-> uncommitted `LandingGuidance` addition (new module, wind-selected runway ends, HUD guidance
-> panel, four new CLI flags, new startup test). Repository root:
+> Generated: 2026-12-09. Repository root:
 > `C:\Users\suraf\.gemini\antigravity\scratch\FlightSimulator`.
 
 ---
@@ -44,9 +42,9 @@ thruster" input (`R`/`F`). See §8 and §16 for the exact consequences.
 
 | Item | Verified value | Source |
 |---|---|---|
-| Entry point | `int main(int argc, char* argv[])` | `src/main.cpp:2580` |
+| Entry point | `int main(int argc, char* argv[])` | `src/main.cpp:2411` |
 | Window title | `3D Flight & Realistic Addis Ababa Simulator (OpenGL 3.3 Core)` | `src/main.cpp:2644` |
-| GL context | 3.3 Core Profile, forward-compatible not requested | `src/main.cpp:2821-2823` |
+| GL context | 3.3 Core Profile, forward-compatible not requested | `src/main.cpp:2636-2638` |
 | Default framebuffer MSAA | `GLFW_SAMPLES = 0` (MSAA is done in the HDR FBO instead) | `src/main.cpp:2639` |
 | VSync | `glfwSwapInterval(1)` | `src/main.cpp:2656` |
 | Default window | 1280×720 (from persisted config `resolutionIndex=0`) | `src/GraphicsSettings.cpp:93-107` |
@@ -99,14 +97,14 @@ FlightSimulator/
 ├─ Project_Report.md           # engineering report (performance numbers not re-verified)
 ├─ flight_settings.cfg         # persisted graphics/audio/GPS/light preferences
 ├─ Aircraft ... etc.
-├─ include/                    # 25 public headers
+├─ include/                    # 24 public headers
 │  ├─ Aircraft.h  Autopilot.h  Camera.h  City.h  Cockpit.h
 │  ├─ Collision.h  CrashEffects.h  DamageSystem.h  FlightAudit.h
 │  ├─ GpwsTypes.h  GraphicsSettings.h  HUD.h  IlsSystem.h
-│  ├─ LandingGuidance.h  Lighting.h  MacroRegionPlan.h  NavigationSystem.h
-│  ├─ PostProcess.h  Shader.h  ShadowMap.h  Skybox.h  SoundSystem.h
-│  └─ Terrain.h  Weather.h  AssetPath.h
-├─ src/                        # 23 implementation units
+│  ├─ Lighting.h  MacroRegionPlan.h  NavigationSystem.h  PostProcess.h
+│  ├─ Shader.h  ShadowMap.h  Skybox.h  SoundSystem.h  Terrain.h
+│  └─ Weather.h  AssetPath.h
+├─ src/                        # 22 implementation units
 │  ├─ main.cpp                 # entry point, CLI, input, frame loop, built-in test suites
 │  ├─ Aircraft.cpp             # OBJ loading, 6-DOF arcade physics, engines, gear, lights
 │  ├─ Terrain.cpp              # infinite heightfield streaming
@@ -116,7 +114,7 @@ FlightSimulator/
 │  ├─ Shader.cpp  PostProcess.cpp  ShadowMap.cpp  Lighting.cpp  Skybox.cpp
 │  ├─ Weather.cpp  Camera.cpp  Collision.cpp  DamageSystem.cpp  CrashEffects.cpp
 │  ├─ SoundSystem.cpp          # WinMM waveOut + software DSP mixer
-│  ├─ Autopilot.cpp  NavigationSystem.cpp  IlsSystem.cpp  LandingGuidance.cpp
+│  ├─ Autopilot.cpp  NavigationSystem.cpp  IlsSystem.cpp
 │  ├─ GraphicsSettings.cpp     # presets, config load/save
 │  └─ FlightAudit.cpp          # A–G integration audit + hardware benchmark
 ├─ shaders/                    # 26 GLSL stages (see §7.6)
@@ -185,7 +183,6 @@ flowchart TB
         AP["Autopilot\nHDG/ALT/VS/SPD/NAV/APR"]
         NAV["NavigationSystem\nwaypoints + moving map"]
         ILS["IlsSystem\nLOC + 3° glideslope"]
-        GUIDE["LandingGuidanceSystem\nHAAB wind runway + 3° path (read-only)"]
         CAM["Camera\nchase / cockpit / crash"]
     end
 
@@ -207,8 +204,6 @@ flowchart TB
     AP --> AC
     NAV --> AP
     ILS --> AP
-    GUIDE --> HUD
-    GUIDE --> ILS
     COL --> WX
     CAM --> PP
     SM --> PP
@@ -246,7 +241,6 @@ input → autopilot/nav/ils → aircraft.update → collision.resolve → damage
 | `Autopilot` | `Autopilot.h/.cpp` | Lateral + vertical modes, target bugs, autothrottle, override/safety disconnects | `toggleMaster`, `toggleHeadingHold`, `toggleAltitudeHold`, `toggleVerticalSpeedHold`, `toggleSpeedHold`, `toggleNavMode`, `toggleApproachMode`, `update` |
 | `NavigationSystem` | `NavigationSystem.h/.cpp` | 5-waypoint route + regional hubs, NM/kts/ETE/XTK, auto-sequencing, moving-map raster, NAV guidance | `initializeDefaultRoute`, `update`, `nextWaypoint`, `addCustomWaypointAhead`, `rasterizeMovingMapRGBA`, `buildNavGuidance` |
 | `IlsSystem` | `IlsSystem.h/.cpp` | 5 presets (AUTO + 4 HAAB runway ends), LOC/GS deviation, capture/flare, guidance | `update`, `cyclePreset`, `buildIlsGuidance` |
-| `LandingGuidanceSystem` | `LandingGuidance.h/.cpp` | Read-only HAAB final-approach guidance: wind-selected runway end, bearing/centerline/3.0° path errors, wrong-direction and past-threshold cue inhibition | `update`, `setConfig`, `getTelemetry`, `selectRunwayEndSign`, `runwayHeadingForSign`, `designatorForSign`, `courseDirectionForSign` |
 | `Weather` | `Weather.h/.cpp` | 6 presets, smooth transitions, auto cycle, wind/turbulence, lightning, rain/snow particles | `setWeather`, `cycleNextWeather`, `update`, `renderParticles`, `getWindVector` |
 | `Lighting` | `Lighting.h/.cpp` | 24 h clock, sun/moon orbital direction, palettes, stars, weather attenuation, valley mist | `update`, `applyToShader`, `renderValleyMist`, `cycleTimePreset`, `advanceTimeHours` |
 | `Skybox` | `Skybox.h/.cpp` | Cubemap sky, Rayleigh/Mie-style scattering, stars, sun/moon, 60×puff clouds | `initialize`, `render`, `renderClouds` |
@@ -283,11 +277,8 @@ with the keyboard input; `Collision` then corrects position; `DamageSystem` supp
 `FlightDamageModifiers` (authority, speed cap, torque bias, ground state) on the next frame.
 
 ### 6.4 Avionics
-`NavigationSystem`, `LandingGuidanceSystem` and `IlsSystem` run before the aircraft update.
-Navigation and ILS expose guidance signals to `Autopilot`; `Cockpit` turns the same telemetry
-into instruments and an MFD; `LandingGuidanceSystem` is read-only and only feeds the HUD
-approach panel. `IlsSystem` AUTO and `LandingGuidanceSystem` share one runway-end selector
-(`selectRunwayEndSign`), so both always agree on the active landing direction. The GPS moving map
+`NavigationSystem` and `IlsSystem` run before the aircraft update and expose guidance signals to
+`Autopilot`; `Cockpit` turns the same telemetry into instruments and an MFD. The GPS moving map
 is only regenerated when the cockpit is the active camera and the MFD is on page 1
 (`main.cpp:3889-3894`).
 
@@ -307,16 +298,16 @@ for the graphics/audio settings modal, weather selector and crash overlay. `Grap
 persists to a text file in the **source** directory.
 
 ### 6.8 Startup self-tests
-Fourteen verification functions run before the first frame: thirteen in the early gate after
-`Terrain`/`City` construction (`src/main.cpp:2878-2884`), plus `verifyWeatherAndDayNight` after
-`Weather` initialization. Any failure aborts with exit code 1.
+Thirteen verification functions run before the first frame: twelve in the early gate at
+`main.cpp:2694-2699`, plus `verifyWeatherAndDayNight` after `Weather` initialization at
+`main.cpp:2891`. Any failure aborts with exit code 1.
 This is the project's de-facto regression suite. See §15.
 
 ---
 
 ## 7. Rendering Pipeline
 
-### 7.1 Verified per-frame order (`src/main.cpp:4266-4485`)
+### 7.1 Verified per-frame order (`src/main.cpp:4034-4250`)
 
 1. **Cascaded shadow depth pass** — only if `ShadowMap::isEnabled()`:
    - `updateCascades(cameraRelPos, cameraForward, activeLightDir, nightFactor, weatherAttenuation)`
@@ -686,36 +677,6 @@ strobe, anti-collision beacon. Each has a keyboard binding and is persisted in
 `flight_settings.cfg`. Landing/taxi/stand spotlights are evaluated in the terrain/city/aircraft
 shaders.
 
-### 11.8 Landing guidance (`LandingGuidanceSystem`)
-- **Role.** Read-only pilot guidance for the HAAB dual runways. It never commands the aircraft
-  or the autopilot; it only produces `LandingGuidanceTelemetry` for the HUD panel.
-- **Runway end selection** (`selectRunwayEndSign`): with wind ≥ 2 m/s it picks the end whose
-  landing course gives the stronger headwind; otherwise it scores the pilot's current heading
-  (65%) plus how far before the threshold the aircraft is (35%). Reasons are reported as
-  `WIND xxx/xxKT`, `CALM WIND - PILOT ALIGNMENT`, `LIGHT WIND - PILOT ALIGNMENT`.
-  `IlsSystem` AUTO calls the same function, so ILS and the guidance panel cannot disagree.
-- **Activation gates:** inside `activationRadiusM` (12000 m) of the selected threshold and
-  between −5 m and `maxHeightAboveRunwayM` (900 m) above the runway surface. Otherwise the
-  status is `OUT OF RANGE` or `HIGH ALTITUDE` and the panel is hidden.
-- **Cue inhibition:** localizer and glideslope cues are valid only when the aircraft is before
-  the threshold **and** the heading error is ≤ 90°. Wrong direction or past threshold sets
-  `WRONG DIRECTION - TURN TO xxx` / `PAST THRESHOLD - NO APPROACH CUES` and the HUD shows
-  `NO CUES`.
-- **Glideslope math:** target height = 15 m threshold crossing + distance × tan(3.0°), compared
-  with true height above the runway surface (`surfaceY` = 42.25 m). Tolerance is the larger of
-  12 m and distance × tan(0.35°). Vertical speed hint =
-  −groundspeed × tan(3.0°) in fpm.
-- **Alignment bands:** heading error ≤ 10°, centerline offset ≤ 12 m. Status labels:
-  `FINAL - ALIGNED ON GLIDESLOPE`, `FINAL - TOO HIGH`, `FINAL - TOO LOW`,
-  `FINAL - CORRECT DIRECTION`.
-- **HUD panel** (`HUD::renderLandingGuidancePanel`, 660×174 px): runway and selection reason,
-  status line, turn arrow (`TURN L`/`HOLD`/`TURN R` or a red cross for `NO CUES`), bearing to
-  threshold, required/current heading and delta, runway elevation, height, required fpm, a
-  localizer bar and a glideslope scale. It draws in chase and cockpit views; in cockpit view
-  without the 2D HUD it moves to the top and suppresses the older approach card.
-- **Dependencies:** `City::queryNearestRunwayByAirport(…, "HAAB")`, `Terrain`, `Aircraft`
-  position/heading/forward/speed, and `WeatherParams` wind. It does not write any state.
-
 ---
 
 ## 12. Audio and Warnings
@@ -835,10 +796,6 @@ Master, engines, environment, weather, warnings, cockpit; persisted. `F6` mutes.
 - Crash overlay: Restart Flight / Exit.
 - In cockpit, ray-picked throttle, flap, gear, dimmer, MFD, parking brake, engine and MCP
   controls.
-- The landing-guidance panel is display-only (no click targets).
-
-> The 2026-12-10 `LandingGuidance` addition introduced **no new keyboard bindings**. All new
-> behaviour is automatic (panel, wind-selected runway end) or CLI-only (see §14.4).
 
 > `README.md` does not list the exterior-light keys (`/`, `'`, `7`, `` ` ``, `Home`, `End`) or
 > parking brake (`\`); they are implemented in code.
@@ -913,10 +870,6 @@ The app finds assets via `AssetPath` even if launched from the project root or `
 | `--mfd-page` | 0..3 | Initial MFD page (code clamps to 3; README says 0..2) |
 | `--ap-engage` / `--nav-engage` / `--apr-engage` | — | Pre-engage AP modes |
 | `--ils-preset` | 0..4 | ILS preset |
-| `--wind` | dir speed | Pin live wind (deg FROM, m/s) for weather and runway selection |
-| `--guidance-radius` | m | Override landing-guidance activation radius (default 12000) |
-| `--guidance-max-alt` | m | Override guidance height gate above the runway (default 900) |
-| `--print-guidance` | — | Print one `[GUIDANCE]` telemetry line before exit (pair with `--verify-frames`) |
 | `--cold-start` | — | HAAB cold-and-dark spawn |
 | `--grounded` | — | Grounded spawn |
 | `--audit-flight` | — | Run A–G integration audit |
@@ -937,9 +890,9 @@ to the exe unless the exe runs from the source tree. See §16.
 ## 15. Testing and Benchmarking
 
 ### 15.1 Built-in startup verification (runs on every launch)
-Before the first frame, these must all return true or the app exits 1. Thirteen are called in
-the early gate (`src/main.cpp:2878-2884`); `verifyWeatherAndDayNight` is called later during
-initialization after `Weather` is constructed.
+Before the first frame, these must all return true or the app exits 1. Twelve are called in
+the early gate (`main.cpp:2694-2699`); `verifyWeatherAndDayNight` is called later during
+initialization after `Weather` is constructed (`main.cpp:2891`).
 
 | Suite | What it exercises |
 |---|---|
@@ -955,7 +908,6 @@ initialization after `Weather` is constructed.
 | `verifyAutopilot` | HDG/ALT/VS/SPD capture, manual override, engine-out disconnect |
 | `verifyGpsNavigation` | NM/kt/ETE/bearing math, auto-sequence, moving map |
 | `verifyIlsSystem` | LOC/GS needles, capture, presets |
-| `verifyLandingGuidance` | Wind picks 07R/25L, aligned and misaligned finals, wrong-direction and past-threshold cue inhibition, runway-elevation glideslope, high-altitude/out-of-range gates, calm-wind fallback, configurable radius |
 | `verifyGpwsSystem` | All 7 spoken warnings, priority/no-cutoff, runway suppression |
 
 Additionally, for seed 1337 at the default spawn, `main.cpp:2721-2748` checks:
@@ -1051,7 +1003,7 @@ Notes:
 
 ### 16.3 Not verified (explicit)
 - Whether the current working tree compiles cleanly.
-- Whether all 14 startup suites pass on the target GPU.
+- Whether all 13 startup suites pass on the target GPU.
 - Actual FPS, VRAM, RAM, or frame-time distribution.
 - Real-world behaviour of cockpit ray picking at every resolution/aspect ratio.
 - Whether all `sounds/gpws/*.wav` files are present/valid (the loader falls back if not).
@@ -1196,22 +1148,17 @@ and 4× MSAA, followed by CPU-side city instance staging. **No measurements were
 | Audio | 44.1 kHz, stereo 16-bit, 4×1024 frames | `SoundSystem.h:102-105` |
 | Shadow cascades | 1–3, 1024/2048 px, PCF 0–6 | `ShadowMap.h`, `GraphicsSettings.cpp` |
 | HDR format | `GL_RGBA16F`, MSAA 0/2/4 | `PostProcess.h/.cpp` |
-| Exposure | 1.08 | `main.cpp:4393+` |
-| Guidance radius / height gate | 12000 m / 900 m | `LandingGuidance.h` |
-| Guidance glideslope / TCH | 3.0° / 15 m | `LandingGuidance.h` |
-| Guidance alignment bands | heading ≤10°, centerline ≤12 m | `LandingGuidance.h` |
-| Wind runway selection | wind ≥ 2 m/s | `LandingGuidance.cpp` |
+| Exposure | 1.08 | `main.cpp:4167` |
 | Window | 1280×720 default (config) | `flight_settings.cfg` |
 
 ## Appendix B — Inspection Ledger
 
 | Category | Count | Lines |
 |---|---:|---:|
-| C++ implementation (`.cpp`) | 23 | 25,828 |
-| Public headers (`.h`) | 25 | 3,359 |
+| C++ implementation (`.cpp`) | 22 | 25,097 |
+| Public headers (`.h`) | 24 | 3,236 |
 | GLSL stages | 26 | 2,542 |
-| **Total inspected source** | **74** | **31,729** |
+| **Total inspected source** | **72** | **30,875** |
 
-Read in full: all 25 headers, `src/main.cpp` (4,523 lines), `src/LandingGuidance.cpp`,
-`shaders/post.frag`.
+Read in full: all 24 headers, `src/main.cpp` (4,290 lines), `shaders/post.frag`.
 Read in targeted ranges: every other `.cpp` and the remaining shaders. No source was changed.

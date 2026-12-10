@@ -1,5 +1,4 @@
 #include "IlsSystem.h"
-#include "LandingGuidance.h"
 
 #include <algorithm>
 #include <cmath>
@@ -37,17 +36,13 @@ const char* IlsSystem::getPresetLabel(int idx) {
     }
 }
 
-void IlsSystem::update(const Aircraft& aircraft,
-                       const Terrain& terrain,
-                       const City& city,
-                       float aglAltitudeM,
-                       float windDirectionDeg,
-                       float windSpeedMps) {
+void IlsSystem::update(const Aircraft& aircraft, const Terrain& terrain, const City& city, float aglAltitudeM) {
     m_telemetry = IlsTelemetry{};
     m_telemetry.selectedPreset = m_presetIdx;
 
     const glm::dvec3 pos = aircraft.getWorldPosition();
     const glm::vec3 fwd = aircraft.getForward();
+    const glm::vec2 acFwdXZ = glm::normalize(glm::vec2(fwd.x, fwd.z) + glm::vec2(0.0f, -1e-5f));
 
     struct ApproachBeam {
         bool valid = false;
@@ -103,15 +98,7 @@ void IlsSystem::update(const Aircraft& aircraft,
             beam = makeBeamFromRunway(rw, (m_presetIdx == 3) ? +1 : -1, (m_presetIdx == 3) ? "07L" : "25R");
         }
     } else {
-        RunwayDescriptor rw = city.queryNearestRunway(pos.x, pos.z, terrain);
-        // Near HAAB, keep AUTO on the international airport even if a regional
-        // strip's rectangle edge happens to be marginally closer to the aircraft.
-        const RunwayDescriptor haabRw =
-            city.queryNearestRunwayByAirport(pos.x, pos.z, terrain, "HAAB");
-        if (haabRw.valid &&
-            std::hypot(pos.x - haabRw.centerX, pos.z - haabRw.centerZ) <= 15000.0) {
-            rw = haabRw;
-        }
+        const RunwayDescriptor rw = city.queryNearestRunway(pos.x, pos.z, terrain);
         if (rw.valid) {
             std::string desigA = rw.designator;
             std::string desigB = rw.designator;
@@ -122,11 +109,11 @@ void IlsSystem::update(const Aircraft& aircraft,
             }
             const ApproachBeam beamA = makeBeamFromRunway(rw, +1, desigA);
             const ApproachBeam beamB = makeBeamFromRunway(rw, -1, desigB);
-            // AUTO follows the wind-favoured landing direction; calm winds fall back
-            // to the pilot's current heading and approach side.
-            const int endSign = LandingGuidanceSystem::selectRunwayEndSign(
-                rw, pos, fwd, windDirectionDeg, windSpeedMps);
-            beam = (endSign >= 0) ? beamA : beamB;
+            const glm::vec2 fromRwXZ(static_cast<float>(pos.x - rw.centerX), static_cast<float>(pos.z - rw.centerZ));
+            // Score each end by approach side (-dot(fromRw, courseDir)) + nose alignment (+dot(acFwd, courseDir))
+            const float scoreA = -glm::dot(fromRwXZ, beamA.courseDir) * 0.002f + glm::dot(acFwdXZ, beamA.courseDir);
+            const float scoreB = -glm::dot(fromRwXZ, beamB.courseDir) * 0.002f + glm::dot(acFwdXZ, beamB.courseDir);
+            beam = (scoreA >= scoreB) ? beamA : beamB;
         }
     }
 

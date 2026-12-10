@@ -4,7 +4,6 @@
 #include "Autopilot.h"
 #include "Camera.h"
 #include "IlsSystem.h"
-#include "LandingGuidance.h"
 #include "NavigationSystem.h"
 #include "Collision.h"
 #include "DamageSystem.h"
@@ -108,7 +107,6 @@ struct HudTelemetry {
     AutopilotState apState{};
     GpsTelemetry gpsTel{};
     IlsTelemetry ilsTel{};
-    LandingGuidanceTelemetry landingGuidance{};
     AircraftExteriorLights extLights{};
     bool parkingBrake = false;
     float brakePressure01 = 0.0f;
@@ -181,9 +179,6 @@ private:
     float measureTextWidth(const std::string& text, float scale) const;
     void addText(const std::string& text, float x, float y, float scale, const glm::vec4& color);
     void addTextCentered(const std::string& text, float cx, float y, float scale, const glm::vec4& color);
-
-    void renderLandingGuidancePanel(const LandingGuidanceTelemetry& guide,
-                                    int screenWidth, int screenHeight, bool placeTop);
 
     static void getWeatherBarLayout(int screenWidth, int screenHeight,
                                     float& outStartX, float& outY, float& outBtnW, float& outBtnH, float& outGap);

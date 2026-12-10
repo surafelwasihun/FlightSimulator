@@ -149,16 +149,6 @@ WeatherParams Weather::getPresetParams(WeatherType type) {
     return p;
 }
 
-void Weather::setWindOverride(float directionDeg, float speedMps) {
-    m_windOverride = true;
-    m_windOverrideDirectionDeg = std::fmod(directionDeg + 360.0f, 360.0f);
-    m_windOverrideSpeedMps = std::max(0.0f, speedMps);
-}
-
-void Weather::clearWindOverride() {
-    m_windOverride = false;
-}
-
 bool Weather::initialize() {
     if (!m_particleShader.loadFromFiles("shaders/particle.vert", "shaders/particle.frag")) {
         return false;
@@ -262,11 +252,6 @@ void Weather::update(float deltaTime, const glm::dvec3& cameraWorldPos, float ti
     if (dirDiff > 180.0f) dirDiff -= 360.0f;
     if (dirDiff < -180.0f) dirDiff += 360.0f;
     m_current.windDirectionDeg = std::fmod(m_current.windDirectionDeg + dirDiff * blend + 360.0f, 360.0f);
-
-    if (m_windOverride) {
-        m_current.windDirectionDeg = m_windOverrideDirectionDeg;
-        m_current.windSpeedMps = m_windOverrideSpeedMps;
-    }
 
     // Occasional lightning bolts during stormy weather
     if (m_current.turbulenceStrength > 0.55f) {

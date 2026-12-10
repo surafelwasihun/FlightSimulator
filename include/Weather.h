@@ -75,10 +75,6 @@ public:
     void toggleAutoMode() { m_autoMode = !m_autoMode; }
     void setParticleScale(float scale);
 
-    // Test/demo override: pins the live wind while weather visuals still blend normally.
-    void setWindOverride(float directionDeg, float speedMps);
-    void clearWindOverride();
-
     WeatherType getTargetType() const { return m_targetType; }
     bool isAutoMode() const { return m_autoMode; }
     const WeatherParams& getCurrentParams() const { return m_current; }
@@ -107,9 +103,6 @@ private:
     static constexpr float kBoxHalfXZ = 58.0f;
     static constexpr float kBoxHalfY  = 34.0f;
     float m_particleScale = 1.0f;
-    bool m_windOverride = false;
-    float m_windOverrideDirectionDeg = 0.0f;
-    float m_windOverrideSpeedMps = 0.0f;
 
     std::vector<WeatherParticle> m_particles;
     std::vector<ParticleVertex> m_particleVerts;
