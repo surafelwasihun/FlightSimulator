@@ -65,6 +65,7 @@ void Terrain::releaseAllGL() {
 
     if (m_sharedEbo != 0) { glDeleteBuffers(1, &m_sharedEbo); m_sharedEbo = 0; }
     if (m_sharedWaterEbo != 0) { glDeleteBuffers(1, &m_sharedWaterEbo); m_sharedWaterEbo = 0; }
+    if (m_sharedShadowEbo != 0) { glDeleteBuffers(1, &m_sharedShadowEbo); m_sharedShadowEbo = 0; }
 
     GLuint textures[4] = { m_texSand, m_texGrass, m_texRock, m_texSnow };
     glDeleteTextures(4, textures);
@@ -161,6 +162,40 @@ void Terrain::buildSharedIndexBuffers() {
         GL_STATIC_DRAW
     );
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+
+    // Coarse step-2 index buffer: distant shadow cascades draw every other grid vertex
+    // (a quarter of the triangles) from the same chunk VBO.
+    m_sharedShadowIndices.clear();
+    const int coarseStep = 2;
+    const int coarseQuads = m_chunkQuads / coarseStep;
+    if (coarseQuads >= 1 && (m_chunkQuads % coarseStep) == 0) {
+        m_sharedShadowIndices.reserve(static_cast<size_t>(coarseQuads) * coarseQuads * 6);
+        for (int z = 0; z < coarseQuads; ++z) {
+            for (int x = 0; x < coarseQuads; ++x) {
+                const int vx = x * coarseStep;
+                const int vz = z * coarseStep;
+                const uint32_t tl = static_cast<uint32_t>(vz * vertsPerSide + vx);
+                const uint32_t tr = static_cast<uint32_t>(vz * vertsPerSide + vx + coarseStep);
+                const uint32_t bl = static_cast<uint32_t>((vz + coarseStep) * vertsPerSide + vx);
+                const uint32_t br = static_cast<uint32_t>((vz + coarseStep) * vertsPerSide + vx + coarseStep);
+                m_sharedShadowIndices.push_back(tl);
+                m_sharedShadowIndices.push_back(bl);
+                m_sharedShadowIndices.push_back(tr);
+                m_sharedShadowIndices.push_back(tr);
+                m_sharedShadowIndices.push_back(bl);
+                m_sharedShadowIndices.push_back(br);
+            }
+        }
+        glGenBuffers(1, &m_sharedShadowEbo);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_sharedShadowEbo);
+        glBufferData(
+            GL_ELEMENT_ARRAY_BUFFER,
+            static_cast<GLsizeiptr>(m_sharedShadowIndices.size() * sizeof(uint32_t)),
+            m_sharedShadowIndices.data(),
+            GL_STATIC_DRAW
+        );
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    }
 
     // Lightweight 8x8 water grid index buffer shared by chunks containing valleys below water level
     constexpr int waterQuads = 8;
@@ -526,6 +561,7 @@ void Terrain::createChunk(const ChunkCoord& coord) {
     chunk.maxHeight = maxH;
     chunk.hasWater = (minH < m_waterLevel + 1.0f);
     chunk.indexCount = static_cast<uint32_t>(m_sharedIndices.size());
+    chunk.shadowIndexCount = static_cast<uint32_t>(m_sharedShadowIndices.size());
 
     glGenVertexArrays(1, &chunk.vao);
     glGenBuffers(1, &chunk.vbo);
@@ -811,8 +847,10 @@ void Terrain::render(const Shader& shader,
 
 void Terrain::renderShadowCascade(const Shader& shadowShader,
                                   const glm::dvec3& cameraWorldPos,
-                                  const glm::mat4& lightViewProj) const {
+                                  const glm::mat4& lightViewProj,
+                                  bool lowDetail) const {
     const std::array<glm::vec4, 6> frustumPlanes = extractFrustumPlanes(lightViewProj);
+    const bool useCoarse = lowDetail && m_sharedShadowEbo != 0;
     for (const auto& kv : m_chunks) {
         const TerrainChunk& chunk = kv.second;
         const float relX = static_cast<float>(chunk.originX - cameraWorldPos.x);
@@ -825,7 +863,13 @@ void Terrain::renderShadowCascade(const Shader& shadowShader,
         const glm::mat4 model = glm::translate(glm::mat4(1.0f), glm::vec3(relX, 0.0f, relZ));
         shadowShader.setMat4("uModel", model);
         glBindVertexArray(chunk.vao);
-        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(chunk.indexCount), GL_UNSIGNED_INT, nullptr);
+        if (useCoarse && chunk.shadowIndexCount > 0) {
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_sharedShadowEbo);
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(chunk.shadowIndexCount), GL_UNSIGNED_INT, nullptr);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_sharedEbo);
+        } else {
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(chunk.indexCount), GL_UNSIGNED_INT, nullptr);
+        }
     }
     glBindVertexArray(0);
 }

@@ -23,9 +23,15 @@ void Autopilot::reset(const Aircraft& aircraft) {
     m_state.targetVsFpm = 0.0f;
     m_disconnectBannerTimer = 0.0f;
     m_manualOverrideHoldSec = 0.0f;
+    m_ilsLocPrevDots = 0.0f;
+    m_ilsLocDotsRate = 0.0f;
 }
 
 bool Autopilot::toggleMaster(const Aircraft& aircraft, bool canEngage) {
+    if (!aircraft.hasAutopilotSystem()) {
+        m_state.master = false;
+        return false;
+    }
     if (m_state.master) {
         setMaster(false, aircraft, "PILOT DISCONNECT");
         return false;
@@ -41,6 +47,9 @@ bool Autopilot::toggleMaster(const Aircraft& aircraft, bool canEngage) {
 }
 
 void Autopilot::setMaster(bool enabled, const Aircraft& aircraft, const std::string& reason) {
+    if (enabled && !aircraft.hasAutopilotSystem()) {
+        return;
+    }
     if (enabled == m_state.master) {
         return;
     }
@@ -97,6 +106,9 @@ void Autopilot::toggleVerticalSpeedHold() {
 }
 
 void Autopilot::toggleSpeedHold(const Aircraft& aircraft) {
+    if (!aircraft.hasAutothrottleSystem()) {
+        return;
+    }
     m_state.speedHold = !m_state.speedHold;
     if (m_state.speedHold) {
         m_state.targetSpeedKts = std::clamp(std::round((aircraft.getSpeed() * 1.94384f) / 5.0f) * 5.0f, 100.0f, 360.0f);
@@ -257,10 +269,21 @@ FlightControlInput Autopilot::update(const Aircraft& aircraft,
     } else if (m_state.lateral == ApLateralMode::ApproachIls) {
         if (guidance.ilsLocValid) {
             m_state.ilsLocCaptured = (std::abs(guidance.ilsLocDevDots) <= 1.2f);
-            // Localizer beam intercept: +devDots = needle right = fly right -> positive heading correction
-            const float locIntercept = std::clamp(guidance.ilsLocDevDots * 24.0f, -32.0f, 32.0f);
+            // Localizer beam intercept: +devDots = needle right = fly right -> positive heading correction.
+            // Add damped deviation-rate lead (negative when the beam error is closing) so heavier,
+            // slower-rolling airframes do not overshoot and oscillate across the centreline.
+            const float dotsRate = (guidance.ilsLocDevDots - m_ilsLocPrevDots) / std::max(deltaTime, 0.01f);
+            m_ilsLocDotsRate += (dotsRate - m_ilsLocDotsRate) * std::min(1.0f, deltaTime * 2.5f);
+            m_ilsLocPrevDots = guidance.ilsLocDevDots;
+            // Slow-rolling airframes (e.g. 737-800: 42 deg/s vs A320neo: 57 deg/s) get a softer
+            // heading gain and more deviation-rate lead, so they do not weave across the
+            // narrow beam on short final. The A320neo reference tuning (57 deg/s) is unchanged.
+            const float rollRatio = std::clamp(57.0f / std::max(20.0f, aircraft.getSpec().rollRateDegPerSec), 1.0f, 1.6f);
+            const float locIntercept = std::clamp(guidance.ilsLocDevDots * (24.0f / rollRatio) +
+                                                      m_ilsLocDotsRate * (9.0f * rollRatio),
+                                                  -32.0f / rollRatio, 32.0f / rollRatio);
             desiredHeadingDeg = wrap360(guidance.ilsCourseDeg + locIntercept);
-            maxBankDeg = (guidance.ilsDistanceM < 900.0f) ? 14.0f : 20.0f;
+            maxBankDeg = (guidance.ilsDistanceM < 900.0f) ? 12.0f : 18.0f;
         } else {
             m_state.ilsLocCaptured = false;
         }
@@ -284,6 +307,10 @@ FlightControlInput Autopilot::update(const Aircraft& aircraft,
     const float curAltM = aircraft.getPosition().y;
     const float curVsMps = aircraft.getVelocity().y;
     const float speedMps = std::max(28.0f, aircraft.getSpeed());
+    // Flare height (and autothrottle retard height): an airframe with a slow pitch response
+    // (e.g. 737-800: 13 deg/s vs A320neo: 17 deg/s) starts the flare higher, so the sink rate
+    // is arrested before touchdown. The A320neo reference airframe keeps the 9 m flare.
+    const float flareAglM = std::clamp(9.0f * (17.0f / std::max(8.0f, aircraft.getSpec().pitchRateDegPerSec)), 9.0f, 13.5f);
 
     float cmdVsMps = 0.0f;
     if (m_state.vertical == ApVerticalMode::AltitudeHold) {
@@ -293,9 +320,13 @@ FlightControlInput Autopilot::update(const Aircraft& aircraft,
     } else if (m_state.vertical == ApVerticalMode::VerticalSpeed) {
         cmdVsMps = std::clamp(m_state.targetVsFpm / 196.8504f, -16.0f, 16.0f);
     } else if (m_state.vertical == ApVerticalMode::GlideSlope) {
-        if (m_state.ilsGsCaptured && aglAltitudeM < 9.0f && guidance.ilsLocValid) {
-            // Smooth autoland flare transitions onto runway aimpoint with gentle ~315 fpm sink
-            cmdVsMps = std::clamp(-1.55f - 0.14f * std::max(0.0f, aglAltitudeM), -3.2f, -1.45f);
+        if (m_state.ilsGsCaptured && aglAltitudeM < flareAglM && guidance.ilsLocValid) {
+            // Smooth autoland flare transitions onto runway aimpoint with gentle ~315 fpm sink.
+            // A slow-pitching airframe (737-800: 13 deg/s) gets a firmer (less negative) flare
+            // sink command so the pitch law arrests the sink before touchdown; the A320neo
+            // reference airframe (17 deg/s, factor 1.0) keeps the original flare law.
+            const float flareSlow = std::clamp(17.0f / std::max(8.0f, aircraft.getSpec().pitchRateDegPerSec), 1.0f, 1.5f);
+            cmdVsMps = std::clamp((-1.55f - 0.14f * std::max(0.0f, aglAltitudeM)) / flareSlow, -3.2f, -1.45f);
         } else if (guidance.ilsGsValid) {
             m_state.ilsGsCaptured = (std::abs(guidance.ilsGsDevDots) <= 1.2f);
             // Smooth 3-deg nominal sink rate adjusted dynamically by glideslope deviation dots
@@ -325,9 +356,22 @@ FlightControlInput Autopilot::update(const Aircraft& aircraft,
 
     // 5. Autothrottle (SPD Hold)
     if (m_state.speedHold && std::abs(manualInput.throttle) < 0.05f) {
-        if (m_state.lateral == ApLateralMode::ApproachIls && m_state.ilsGsCaptured && aglAltitudeM < 9.0f) {
-            // Flare idle retard onto runway surface
-            out.throttle = std::clamp((0.16f - aircraft.getThrottle()) * 3.8f, -1.0f, 1.0f);
+        if (m_state.lateral == ApLateralMode::ApproachIls && m_state.ilsGsCaptured && aglAltitudeM < flareAglM) {
+            // Flare retard. Aircraft without a stall model use the classic idle retard.
+            // Aircraft with a stall model (A320neo) bleed speed toward a safe touchdown
+            // speed of at least 1.20 x stall: flight-idle with full flap bleeds speed very
+            // fast on heavy aircraft, which caused a stall sink and a hard landing.
+            float retardThr = 0.16f;
+            const float stallMps = aircraft.getStallSpeedMps();
+            if (stallMps > 0.5f) {
+                const float targetSpeedMps = m_state.targetSpeedKts / 1.94384f;
+                const float flapDragScale = 1.0f - 0.34f * std::clamp(aircraft.getFlapAngleDegrees() / 30.0f, 0.0f, 1.0f);
+                const float gearDragScale = 1.0f - 0.05f * aircraft.getGearDeployProgress();
+                const float aeroMaxMps = std::max(60.0f, aircraft.getMaxSpeed() * flapDragScale * gearDragScale);
+                const float touchdownMps = std::max(stallMps * 1.20f, targetSpeedMps * 0.90f);
+                retardThr = std::clamp(touchdownMps / aeroMaxMps, 0.05f, 1.0f);
+            }
+            out.throttle = std::clamp((retardThr - aircraft.getThrottle()) * 3.8f, -1.0f, 1.0f);
         } else {
             const float targetSpeedMps = m_state.targetSpeedKts / 1.94384f;
             const float flapDragScale = 1.0f - 0.34f * std::clamp(aircraft.getFlapAngleDegrees() / 30.0f, 0.0f, 1.0f);

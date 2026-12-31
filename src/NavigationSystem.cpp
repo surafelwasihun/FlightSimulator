@@ -277,7 +277,7 @@ void NavigationSystem::rasterizeMovingMapRGBA(const Aircraft& aircraft,
                                               const City& /*city*/,
                                               int texSize,
                                               std::vector<uint8_t>& outRgba) const {
-    const int N = std::clamp(texSize, 32, 128);
+    const int N = std::clamp(texSize, 32, 256);
     outRgba.resize(static_cast<size_t>(N) * static_cast<size_t>(N) * 4u);
 
     const glm::dvec3 pos = aircraft.getWorldPosition();
@@ -287,66 +287,178 @@ void NavigationSystem::rasterizeMovingMapRGBA(const Aircraft& aircraft,
     const float cosH = std::cos(hdgRad);
     const float sinH = std::sin(hdgRad);
     const float waterLvl = terrain.getWaterLevel();
-    const float chunkSize = terrain.getChunkWorldSize();
+    const float stepM = rangeM * invHalf; // world metres per map pixel
+
+    auto sstep = [](float e0, float e1, float x) {
+        const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
+    auto hashCell = [](double vx, double vz) {
+        const double v = std::sin(vx * 12.9898 + vz * 78.233) * 43758.5453;
+        return static_cast<float>(v - std::floor(v));
+    };
+    auto lineDist = [](double v, double spacing, double offset) {
+        double m = std::fmod(v - offset, spacing);
+        if (m < 0.0) m += spacing;
+        return std::min(m, spacing - m);
+    };
+
+    // Rotate from map-screen frame (right, up) to world (East +X, South +Z = -North)
+    auto mapPoint = [&](int px, int py, double& wx, double& wz) {
+        const float mapRight = (static_cast<float>(px) * invHalf) - 1.0f;
+        const float mapUp = (static_cast<float>(N - 1 - py) * invHalf) - 1.0f;
+        const float worldOffEast  = (mapRight * cosH + mapUp * sinH) * rangeM;
+        const float worldOffNorth = (-mapRight * sinH + mapUp * cosH) * rangeM;
+        wx = pos.x + static_cast<double>(worldOffEast);
+        wz = pos.z - static_cast<double>(worldOffNorth);
+    };
+
+    // 1. Sample a height grid with a one-pixel border so relief shading and contour
+    //    lines can be derived without extra terrain queries.
+    const int G = N + 2;
+    std::vector<float> hgrid(static_cast<size_t>(G) * static_cast<size_t>(G));
+    for (int gy = 0; gy < G; ++gy) {
+        for (int gx = 0; gx < G; ++gx) {
+            double wx = 0.0, wz = 0.0;
+            mapPoint(gx - 1, gy - 1, wx, wz);
+            hgrid[static_cast<size_t>(gy) * static_cast<size_t>(G) + static_cast<size_t>(gx)] = terrain.getHeightAt(wx, wz);
+        }
+    }
+    auto hAt = [&](int gx, int gy) {
+        return hgrid[static_cast<size_t>(gy) * static_cast<size_t>(G) + static_cast<size_t>(gx)];
+    };
+
+    // 2. Hypsometric terrain tint ramp (sRGB): lush lowlands -> olive highlands ->
+    //    ochre hills -> brown ridges -> alpine rock -> snow caps.
+    struct RampStop { float h, r, g, b; };
+    static constexpr RampStop kStops[] = {
+        {   6.0f,  54.0f, 102.0f,  68.0f },
+        {  28.0f,  72.0f, 114.0f,  70.0f },
+        {  95.0f,  98.0f, 124.0f,  74.0f },
+        { 175.0f, 132.0f, 128.0f,  80.0f },
+        { 265.0f, 142.0f, 114.0f,  78.0f },
+        { 365.0f, 134.0f, 112.0f,  98.0f },
+        { 470.0f, 156.0f, 152.0f, 150.0f },
+        { 560.0f, 222.0f, 226.0f, 232.0f },
+    };
+    const int stopCount = static_cast<int>(sizeof(kStops) / sizeof(kStops[0]));
+
+    const float contourInterval = (rangeM > 4500.0f) ? 100.0f : ((rangeM > 2500.0f) ? 50.0f : 25.0f);
+    const float minorRoadZoom = sstep(46.0f, 30.0f, stepM); // 160 m street grid only when it resolves cleanly
+    const float majorHalfW = std::max(11.0f, stepM * 0.62f);
+    const float minorHalfW = std::max(5.0f, stepM * 0.52f);
 
     for (int py = 0; py < N; ++py) {
-        // Screen Y down -> North/Forward (+up on map) corresponds to negative v
-        const float mapUp = (static_cast<float>(N - 1 - py) * invHalf) - 1.0f;
         for (int px = 0; px < N; ++px) {
-            const float mapRight = (static_cast<float>(px) * invHalf) - 1.0f;
-            // Rotate from map-screen frame (right, up) to world (East +X, South +Z = -North)
-            const float worldOffEast  = (mapRight * cosH + mapUp * sinH) * rangeM;
-            const float worldOffNorth = (-mapRight * sinH + mapUp * cosH) * rangeM;
-            const double wx = pos.x + static_cast<double>(worldOffEast);
-            const double wz = pos.z - static_cast<double>(worldOffNorth);
+            double wx = 0.0, wz = 0.0;
+            mapPoint(px, py, wx, wz);
+            const int gx = px + 1;
+            const int gy = py + 1;
+            const float h = hAt(gx, gy);
+            const float hW = hAt(gx - 1, gy);
+            const float hE = hAt(gx + 1, gy);
+            const float hUp = hAt(gx, gy - 1); // one pixel up on the map
+            const float hDn = hAt(gx, gy + 1);
 
-            uint8_t r = 18, g = 46, b = 26;
-            const float h = terrain.getHeightAt(wx, wz);
+            float r = 0.0f, g = 0.0f, b = 0.0f;
 
             if (h <= waterLvl + 1.0f) {
-                r = 16; g = 58; b = 112; // River / lake
-            } else if (h > 220.0f) {
-                r = 158; g = 162; b = 168; // High alpine peaks / Entoto summit snow/rock
-            } else if (h > 135.0f) {
-                r = 88; g = 74; b = 52;    // Mountain ridge brown
-            } else if (wz < -1040.0 && std::hypot(wx - 400.0, wz + 550.0) < 4400.0) {
-                r = 22; g = 68; b = 34;    // Entoto eucalyptus forest
+                // Lake / river water: deep blue with a brighter shallow rim near the shore
+                const float shallow = sstep(waterLvl + 4.0f, waterLvl + 1.0f, h);
+                r = 20.0f + 22.0f * shallow;
+                g = 66.0f + 40.0f * shallow;
+                b = 118.0f + 34.0f * shallow;
             } else {
-                // Addis urban basin vs countryside
-                const double dCore = std::hypot((wx + 80.0) / 1550.0, (wz + 380.0) / 960.0);
-                const bool inAddisBasin = (std::hypot(wx - 400.0, wz + 550.0) < 4200.0) && (wz >= -1040.0);
-                if (inAddisBasin && dCore < 1.15) {
-                    r = 66; g = 68; b = 74; // Urban city footprint
+                // 3. Smooth elevation tint
+                int si = 0;
+                while (si + 2 < stopCount && h > kStops[si + 1].h) ++si;
+                const RampStop& a = kStops[si];
+                const RampStop& c = kStops[si + 1];
+                const float t = std::clamp((h - a.h) / (c.h - a.h), 0.0f, 1.0f);
+                r = a.r + (c.r - a.r) * t;
+                g = a.g + (c.g - a.g) * t;
+                b = a.b + (c.b - a.b) * t;
+
+                // 4. North-west relief shading from the world-space height gradient
+                const float dRight = (hE - hW) / (2.0f * stepM);
+                const float dUp = (hUp - hDn) / (2.0f * stepM);
+                const float gradE = dRight * cosH + dUp * sinH;
+                const float gradN = -dRight * sinH + dUp * cosH;
+                const float invLen = 1.0f / std::sqrt(gradE * gradE + gradN * gradN + 1.0f);
+                const float shade = std::clamp((0.60f * gradE - 0.60f * gradN + 0.70f) * invLen / 0.70f, 0.52f, 1.30f);
+                r *= shade; g *= shade; b *= shade;
+
+                // 5. Contour lines between elevation bands
+                const float c0 = std::floor((h - waterLvl) / contourInterval);
+                const float cE = std::floor((hE - waterLvl) / contourInterval);
+                const float cD = std::floor((hDn - waterLvl) / contourInterval);
+                if (c0 != cE || c0 != cD) {
+                    r *= 0.80f; g *= 0.80f; b *= 0.80f;
                 }
-            }
 
-            // Highlight main procedural road grid arteries (160m major avenues inside urban basins)
-            const double lx = std::fmod(wx, static_cast<double>(chunkSize));
-            const double normLx = (lx < 0.0) ? (lx + chunkSize) : lx;
-            const double lz = std::fmod(wz, static_cast<double>(chunkSize));
-            const double normLz = (lz < 0.0) ? (lz + chunkSize) : lz;
-            const double modX = std::abs(std::fmod(normLx, 160.0) - 80.0);
-            const double modZ = std::abs(std::fmod(normLz, 160.0) - 80.0);
-            if ((modX < 18.0 || modZ < 18.0) && h > waterLvl + 1.0f && wz >= -1040.0) {
-                r = static_cast<uint8_t>(std::min(255, static_cast<int>(r) + 22));
-                g = static_cast<uint8_t>(std::min(255, static_cast<int>(g) + 22));
-                b = static_cast<uint8_t>(std::min(255, static_cast<int>(b) + 16));
-            }
+                // 6. Entoto eucalyptus forest belt (north mountain range)
+                if (wz < -1030.0) {
+                    const float forest = sstep(-1040.0f, -1130.0f, static_cast<float>(wz)) *
+                                         sstep(4400.0f, 3850.0f, static_cast<float>(std::hypot(wx - 400.0, wz + 550.0)));
+                    if (forest > 0.001f) {
+                        const float dapple = (hashCell(std::floor(wx / 120.0), std::floor(wz / 120.0)) - 0.5f) * 26.0f;
+                        const float fa = forest * 0.66f;
+                        r += (34.0f + dapple - r) * fa;
+                        g += (82.0f + dapple - g) * fa;
+                        b += (50.0f + dapple * 0.6f - b) * fa;
+                    }
+                }
 
-            // HAAB Bole Airport Apron & Dual Runways (exact world footprints!)
-            if (wx >= 1180.0 && wx <= 2840.0 && wz >= -800.0 && wz <= -95.0) {
-                r = 46; g = 52; b = 60; // Airport plateau pad
-                const bool rw07R = (wx >= 1210.0 && wx <= 2790.0 && wz >= -276.0 && wz <= -204.0);
-                const bool rw07L = (wx >= 1310.0 && wx <= 2690.0 && wz >= -170.0 && wz <= -110.0);
-                if (rw07R || rw07L) {
-                    r = 210; g = 216; b = 224; // Crisp runway strip on map
+                // 7. Addis Ababa urban basin footprint
+                float urban = 0.0f;
+                if (wz >= -1040.0) {
+                    const double dCore = std::hypot((wx + 80.0) / 1550.0, (wz + 380.0) / 960.0);
+                    urban = sstep(1.26f, 0.92f, static_cast<float>(dCore));
+                }
+                if (urban > 0.001f) {
+                    const float block = (hashCell(std::floor(wx / 160.0 + 0.5), std::floor(wz / 160.0 + 0.5)) - 0.5f) * 22.0f;
+                    const float ua = urban * 0.80f;
+                    r += (100.0f + block - r) * ua;
+                    g += (98.0f + block - g) * ua;
+                    b += (98.0f + block * 0.9f - b) * ua;
+                }
+
+                // 8. Road network (inside the Addis basin only): 640 m avenues at every zoom,
+                //    160 m street grid only once it resolves cleanly above pixel size.
+                if (wz >= -1040.0 && std::hypot(wx - 400.0, wz + 550.0) < 4400.0) {
+                    const float md = static_cast<float>(std::min(lineDist(wx, 640.0, 80.0), lineDist(wz, 640.0, 80.0)));
+                    const float aMaj = sstep(majorHalfW, majorHalfW * 0.35f, md) * (0.34f + 0.42f * urban);
+                    if (aMaj > 0.001f) {
+                        r += (214.0f - r) * aMaj;
+                        g += (188.0f - g) * aMaj;
+                        b += (128.0f - b) * aMaj;
+                    }
+                    if (minorRoadZoom > 0.01f && urban > 0.05f) {
+                        const float mn = static_cast<float>(std::min(lineDist(wx, 160.0, 80.0), lineDist(wz, 160.0, 80.0)));
+                        const float aMin = sstep(minorHalfW, minorHalfW * 0.35f, mn) * minorRoadZoom * urban * 0.62f;
+                        if (aMin > 0.001f) {
+                            r += (176.0f - r) * aMin;
+                            g += (166.0f - g) * aMin;
+                            b += (140.0f - b) * aMin;
+                        }
+                    }
+                }
+
+                // 9. HAAB Bole International Airport apron and dual runways (exact world footprints)
+                if (wx >= 1180.0 && wx <= 2840.0 && wz >= -800.0 && wz <= -95.0) {
+                    r = 56.0f; g = 62.0f; b = 72.0f;
+                    const bool rw07R = (wx >= 1210.0 && wx <= 2790.0 && wz >= -276.0 && wz <= -204.0);
+                    const bool rw07L = (wx >= 1310.0 && wx <= 2690.0 && wz >= -170.0 && wz <= -110.0);
+                    if (rw07R || rw07L) {
+                        r = 218.0f; g = 224.0f; b = 232.0f;
+                    }
                 }
             }
 
             const size_t idx = (static_cast<size_t>(py) * static_cast<size_t>(N) + static_cast<size_t>(px)) * 4u;
-            outRgba[idx + 0] = r;
-            outRgba[idx + 1] = g;
-            outRgba[idx + 2] = b;
+            outRgba[idx + 0] = static_cast<uint8_t>(std::clamp(r, 0.0f, 255.0f));
+            outRgba[idx + 1] = static_cast<uint8_t>(std::clamp(g, 0.0f, 255.0f));
+            outRgba[idx + 2] = static_cast<uint8_t>(std::clamp(b, 0.0f, 255.0f));
             outRgba[idx + 3] = 255;
         }
     }

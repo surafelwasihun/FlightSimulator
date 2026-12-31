@@ -5323,7 +5323,9 @@ void City::update(double playerX,
         std::sort(missing.begin(), missing.end(), [](const PendingCityChunk& a, const PendingCityChunk& b) {
             return a.prioritySq < b.prioritySq;
         });
-        const size_t maxPerFrame = synchronousLoad ? missing.size() : size_t(2);
+        // Stream one chunk per frame while flying: spreads the generation cost over
+        // several frames so crossing a chunk border causes a smaller frame-time spike.
+        const size_t maxPerFrame = synchronousLoad ? missing.size() : size_t(1);
         const size_t count = std::min(missing.size(), maxPerFrame);
         for (size_t i = 0; i < count; ++i) {
             createCityChunk(missing[i].coord, terrain);
@@ -5430,6 +5432,16 @@ void City::update(double playerX,
 
     // 4. Advance ambient orbiting AI aircraft around Addis & HAAB flight patterns
     for (AirTrafficAgent& air : m_airTraffic) {
+        if (!air.alive) {
+            if (deltaTime > 0.0f) {
+                air.respawnTimer -= deltaTime;
+                if (air.respawnTimer <= 0.0f) {
+                    air.alive = true;
+                    air.respawnTimer = 0.0f;
+                }
+            }
+            continue;
+        }
         if (deltaTime > 0.0f) {
             air.angleRad += air.angularSpeed * deltaTime;
             if (air.angleRad > glm::two_pi<float>()) air.angleRad -= glm::two_pi<float>();
@@ -5591,6 +5603,9 @@ void City::render(const Shader& shader,
     // Emit airborne ambient AI traffic jets into MESH_AIRCRAFT_JET batch
     for (size_t i = 0; i < m_airTraffic.size(); ++i) {
         const AirTrafficAgent& air = m_airTraffic[i];
+        if (!air.alive) {
+            continue;
+        }
         const float irx = static_cast<float>(air.worldX - cameraWorldPos.x);
         const float irz = static_cast<float>(air.worldZ - cameraWorldPos.z);
         if (irx * irx + irz * irz > (4200.0f * m_lodDistScale) * (4200.0f * m_lodDistScale)) {
@@ -5690,7 +5705,15 @@ void City::renderShadowCascade(const Shader& shadowShader,
 
             const float irx = static_cast<float>(inst.worldX - cameraWorldPos.x);
             const float irz = static_cast<float>(inst.worldZ - cameraWorldPos.z);
-            if (irx * irx + irz * irz > cullRadSq) continue;
+            const float instDistSq = irx * irx + irz * irz;
+            if (instDistSq > cullRadSq) continue;
+            // Dense tree cover dominates far-cascade vertex load while its small canopy
+            // shadows are sub-texel at range; keep only the nearer half of distant cascades.
+            if (cascadeIdx >= 1 &&
+                (inst.meshId == MESH_TREE || inst.meshId == MESH_TREE_BROAD || inst.meshId == MESH_TREE_CYPRESS) &&
+                instDistSq > cascadeRadius * cascadeRadius * 0.36f) {
+                continue;
+            }
             const float maxExtent = std::max(inst.scale.y, std::max(inst.scale.x, inst.scale.z));
             if (!isSphereInCityFrustum(frustumPlanes, irx, inst.baseY + inst.scale.y * 0.5f, irz, maxExtent * 1.15f + 2.5f)) {
                 continue;
@@ -5727,6 +5750,7 @@ void City::renderShadowCascade(const Shader& shadowShader,
     if (cascadeIdx <= 1) {
         for (size_t i = 0; i < m_airTraffic.size(); ++i) {
             const AirTrafficAgent& air = m_airTraffic[i];
+            if (!air.alive) continue;
             const float irx = static_cast<float>(air.worldX - cameraWorldPos.x);
             const float irz = static_cast<float>(air.worldZ - cameraWorldPos.z);
             if (irx * irx + irz * irz > cullRadSq) continue;
@@ -5890,6 +5914,7 @@ void City::gatherAirTrafficColliders(double worldX,
                                      std::vector<BuildingCollider>& outColliders) const {
     outColliders.clear();
     for (const AirTrafficAgent& air : m_airTraffic) {
+        if (!air.alive) continue;
         const double dx = air.worldX - worldX;
         const double dz = air.worldZ - worldZ;
         const float halfSpan = std::max(air.span, air.length) * 0.5f;
@@ -5909,6 +5934,24 @@ void City::gatherAirTrafficColliders(double worldX,
         bc.category = BuildingCategory::ParkedAircraft;
         outColliders.push_back(bc);
     }
+}
+
+bool City::getAirTrafficPosition(int index, glm::dvec3& outPos, float& outRadius) const {
+    if (index < 0 || index >= static_cast<int>(m_airTraffic.size())) return false;
+    const AirTrafficAgent& air = m_airTraffic[static_cast<size_t>(index)];
+    if (!air.alive) return false;
+    outPos = glm::dvec3(air.worldX, static_cast<double>(air.altitude + air.height * 0.45f), air.worldZ);
+    outRadius = std::max(air.span, air.length) * 0.45f;
+    return true;
+}
+
+bool City::destroyAirTraffic(int index) {
+    if (index < 0 || index >= static_cast<int>(m_airTraffic.size())) return false;
+    AirTrafficAgent& air = m_airTraffic[static_cast<size_t>(index)];
+    if (!air.alive) return false;
+    air.alive = false;
+    air.respawnTimer = 50.0f;
+    return true;
 }
 
 void City::gatherVehicleColliders(double worldX,

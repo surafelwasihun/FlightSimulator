@@ -149,6 +149,15 @@ glm::vec3 Lighting::getEffectiveZenithColor(const WeatherParams& weather, float 
     return glm::clamp(m_skyZenithColor * weather.skyTint + lightning * lightningFlash * 0.45f, 0.0f, 1.0f);
 }
 
+namespace {
+// Mirrors the shaders' toLinear(): pow(max(srgb, 0), 2.2) per channel.
+glm::vec3 srgbToLinear(const glm::vec3& srgb) {
+    return glm::vec3(std::pow(std::max(srgb.r, 0.0f), 2.2f),
+                     std::pow(std::max(srgb.g, 0.0f), 2.2f),
+                     std::pow(std::max(srgb.b, 0.0f), 2.2f));
+}
+} // namespace
+
 void Lighting::applyToShader(const Shader& shader,
                              float aircraftAltitude,
                              const WeatherParams& weather,
@@ -165,6 +174,13 @@ void Lighting::applyToShader(const Shader& shader,
     shader.setVec3("uAmbientColor", effAmbient);
     shader.setVec3("uSkyHorizonColor", effHorizon);
     shader.setVec3("uSkyZenithColor", effZenith);
+    // Linear-space copies: fragment shaders sample these instead of running pow() per pixel.
+    const glm::vec3 effLightClamped = glm::min(effLight, glm::vec3(1.0f));
+    const float effLightGain = std::max(std::max(effLight.r, std::max(effLight.g, effLight.b)), 1.0f);
+    shader.setVec3("uSunColorLin", srgbToLinear(effLightClamped) * effLightGain);
+    shader.setVec3("uAmbientColorLin", srgbToLinear(effAmbient));
+    shader.setVec3("uSkyHorizonColorLin", srgbToLinear(effHorizon));
+    shader.setVec3("uSkyZenithColorLin", srgbToLinear(effZenith));
     shader.setFloat("uAircraftAltitude", aircraftAltitude);
     shader.setFloat("uVisibilityMeters", weather.visibilityMeters);
     shader.setFloat("uWeatherWetness", weather.wetness);

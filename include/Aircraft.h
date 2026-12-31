@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AircraftSpec.h"
 #include "Shader.h"
 
 #include <glad/glad.h>
@@ -103,6 +104,21 @@ public:
     Aircraft& operator=(const Aircraft&) = delete;
 
     bool loadModel(const std::string& objPath);
+    void unloadModel() { releaseGL(); }
+    bool hasModel() const { return m_vao != 0; }
+
+    // Data-driven airframe configuration. Applying a spec changes the real flight
+    // model, fuel tank, gear geometry, cockpit eye point and system availability.
+    void applySpec(const AircraftSpec& spec, bool resetState = true);
+    const AircraftSpec& getSpec() const { return m_spec; }
+    float getStallSpeedMps() const { return m_spec.stallSpeedMps; }
+    float getCruiseSpeedMps() const { return m_spec.cruiseSpeedMps; }
+    bool hasAutopilotSystem() const { return m_spec.autopilot; }
+    bool hasAutothrottleSystem() const { return m_spec.autothrottle; }
+    bool hasIlsSystem() const { return m_spec.ils; }
+    bool hasGpwsSystem() const { return m_spec.gpws; }
+    bool hasRetractableGear() const { return m_spec.retractableGear; }
+    bool hasFlapSystem() const { return m_spec.flaps; }
     void update(const FlightControlInput& input,
                 float deltaTime,
                 const glm::vec3& windVector = glm::vec3(0.0f),
@@ -115,6 +131,8 @@ public:
                 float simTimeSec = 0.0f,
                 float nightFactor = 0.0f) const;
     void renderShadow(const Shader& shadowShader, const glm::dvec3& cameraWorldPos) const;
+    // Translucent piston-propeller blur slices; call after the opaque scene pass.
+    void renderPropBlur(const Shader& shader, const glm::dvec3& cameraWorldPos) const;
 
     // Exterior Lighting Systems (Landing, Taxi, Parking/Stand, Nav, Strobe, Anti-Collision Beacon)
     void setExteriorLights(const AircraftExteriorLights& lights) { m_extLights = lights; }
@@ -166,7 +184,7 @@ public:
     float getEnginePowerPercent() const { return m_enginePower * 100.0f; }
 
     // Twin-Engine Management (0 = Left, 1 = Right) & Jet-A1 Fuel System
-    static constexpr float kMaxFuelCapacityKg = 2400.0f;
+    static constexpr float kMaxFuelCapacityKg = 2400.0f; // default airframe tank
     static constexpr float kLowFuelPercentThreshold = 15.0f;
 
     void resetEnginesAndFuel(bool enginesRunning = true, float initialPower01 = 0.42f);
@@ -177,6 +195,10 @@ public:
     void failEngine(int engineIdx);
     const TwinEngineUnit& getEngine(int engineIdx) const;
     int getRunningEngineCount() const;
+    // Piston propeller RPM derived from engine state and power (0 when shut down and static).
+    float getPropRpm() const;
+    // Flap limit speed for this airframe (piston props use lower GA VFE speeds).
+    float getFlapLimitSpeedMps(int notch) const;
     bool isAnyEngineRunningOrStarting() const;
     bool hasAnyEngineFailed() const;
     float getEngineAsymmetryYawBias() const;
@@ -184,8 +206,8 @@ public:
     void setFuelKg(float kg);
     void refuelFull();
     float getFuelKg() const { return m_fuelKg; }
-    float getMaxFuelKg() const { return kMaxFuelCapacityKg; }
-    float getFuelPercent() const { return (m_fuelKg / kMaxFuelCapacityKg) * 100.0f; }
+    float getMaxFuelKg() const { return m_maxFuelKg; }
+    float getFuelPercent() const { return (m_fuelKg / std::max(1.0f, m_maxFuelKg)) * 100.0f; }
     float getFuelFlowKgPerHr() const { return m_fuelFlowKgPerHr; }
     bool isFuelEmpty() const { return m_fuelKg <= 0.05f; }
     bool isLowFuel() const { return getFuelPercent() <= kLowFuelPercentThreshold; }
@@ -205,6 +227,13 @@ public:
     float getElevatorDeflectionDeg() const { return m_elevatorDeflectionDeg; }
     float getRudderDeflectionDeg() const { return m_rudderDeflectionDeg; }
 
+    // Speed brake / spoiler panels (only on airframes with parts.spoilerCount > 0)
+    bool toggleSpeedBrake() { m_speedBrakeArmed = !m_speedBrakeArmed; return m_speedBrakeArmed; }
+    bool isSpeedBrakeArmed() const { return m_speedBrakeArmed; }
+    float getSpoilerAngleDeg() const { return m_spoilerAngleDeg; }
+    float getSpoilerDeploy01() const { return std::clamp(m_spoilerAngleDeg / 45.0f, 0.0f, 1.0f); }
+    bool hasSpoilers() const { return m_spec.parts.spoilerCount > 0; }
+
     // Transform & flight state helpers
     void setPosition(const glm::dvec3& pos) { m_position = pos; }
     void setOrientation(const glm::quat& ori) { m_orientation = glm::normalize(ori); }
@@ -222,6 +251,10 @@ public:
     float getMinSpeed() const { return m_minSpeed; }
     float getMaxSpeed() const { return m_maxSpeed; }
     float getBoundingRadius() const { return m_boundingRadius; }
+    // Axis-aligned local-space mesh bounds (metres). Used by the hangar preview
+    // to frame every airframe consistently; zero-sized before a model is loaded.
+    const glm::vec3& getLocalBoundsMin() const { return m_localBoundsMin; }
+    const glm::vec3& getLocalBoundsMax() const { return m_localBoundsMax; }
     float getPitchRate() const { return m_pitchRate; }
     float getRollRate() const { return m_rollRate; }
     float getYawRate() const { return m_yawRate; }
@@ -252,6 +285,11 @@ private:
     float m_maxSpeed = 240.0f;
     float m_maxAltitude = 1600.0f;
     float m_boundingRadius = 3.2f;
+    glm::vec3 m_localBoundsMin{ 0.0f };
+    glm::vec3 m_localBoundsMax{ 0.0f };
+
+    AircraftSpec m_spec{};
+    float m_maxFuelKg = kMaxFuelCapacityKg;
 
     // Smoothed angular & vertical velocities (radians/sec, meters/sec)
     float m_pitchRate = 0.0f;
@@ -278,6 +316,8 @@ private:
     float m_aileronDeflectionDeg = 0.0f;  // +roll => right aileron UP / left aileron DOWN
     float m_elevatorDeflectionDeg = 0.0f; // +pitch => elevator trailing edge UP
     float m_rudderDeflectionDeg = 0.0f;   // +yaw => rudder trailing edge LEFT
+    bool  m_speedBrakeArmed = false;      // cockpit speed brake lever armed
+    float m_spoilerAngleDeg = 0.0f;       // smoothed spoiler panel deflection (0..45 deg)
 
     GLuint m_vao = 0;
     GLuint m_vbo = 0;
@@ -291,16 +331,29 @@ private:
     // Lightweight procedurally-built movable aircraft components (attached cleanly in model space)
     AircraftAttachMesh m_flapMesh;         // Span=2.15m, chord=0.48m hinged along Z=0
     AircraftAttachMesh m_aileronMesh;      // Span=2.05m, chord=0.36m hinged along Z=0
+    AircraftAttachMesh m_flapOutMesh;      // Outboard trailing-edge flap panel
+    AircraftAttachMesh m_slatMesh;         // Leading-edge slat strip
+    AircraftAttachMesh m_spoilerMesh;      // Inboard spoiler / speed brake panel
+    AircraftAttachMesh m_spoilerOutMesh;   // Outboard spoiler / speed brake panel
     AircraftAttachMesh m_elevatorMesh;     // Span=2.10m, chord=0.36m hinged along Z=0
     AircraftAttachMesh m_rudderMesh;       // Vertical fin rudder height=1.36m, chord=0.44m hinged along Z=0
     AircraftAttachMesh m_gearStrutMesh;    // Metallic oleo strut, torque link & collar extending along -Y
     AircraftAttachMesh m_gearTireMesh;     // Dual cylindrical rubber tires & center axle around local X
     AircraftAttachMesh m_gearWheelRimMesh; // Machined alloy wheel hub rims paired with gear tires
     AircraftAttachMesh m_gearDoorMesh;     // Flush fuselage bay cover panel
+    AircraftAttachMesh m_gearFairingNoseMesh; // Streamlined nose wheel fairing (light GA gear)
+    AircraftAttachMesh m_gearFairingMainMesh; // Streamlined main wheel fairings (light GA gear)
     AircraftAttachMesh m_lightBulbMesh;    // Optical dome lens emitter for nav, strobe, beacon & flood lights
     AircraftAttachMesh m_lightBezelMesh;   // Parabolic metal reflector bezel ring for landing/taxi housings
     AircraftAttachMesh m_flapTrackMesh;    // Under-wing aerodynamic flap track fairing canoes
     AircraftAttachMesh m_beamConeMesh;     // Volumetric additive haze cone for landing/taxi beams
+    AircraftAttachMesh m_fanMesh;          // Rotating turbofan fan: spinner cone + blades
+    AircraftAttachMesh m_propMesh;         // Rotating tractor propeller: two twisted blades (piston)
+    AircraftAttachMesh m_propSpinnerMesh;  // Polished aluminium propeller spinner (piston)
+    AircraftAttachMesh m_propTipMesh;      // Yellow painted blade tip markings (piston)
+    AircraftAttachMesh m_propSmearMesh;    // r.p.m.-driven blade smear wedges (piston)
+    AircraftAttachMesh m_propBlurMesh;     // High-power propeller blur disc (piston, blended)
+    mutable std::array<float, 2> m_fanAngleRad{ 0.0f, 0.0f }; // per-engine fan / propeller rotation angle
 
     AircraftExteriorLights m_extLights{};
     mutable float m_cachedDarkMix = 0.0f;

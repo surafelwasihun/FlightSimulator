@@ -276,7 +276,7 @@ void HUD::getCrashOverlayLayout(int screenWidth, int screenHeight,
     const float W = static_cast<float>(screenWidth);
     const float H = static_cast<float>(screenHeight);
     outW = std::min(480.0f, std::max(340.0f, W - 80.0f));
-    outH = 192.0f;
+    outH = 206.0f;
     outX = (W - outW) * 0.5f;
     outY = std::min(H - outH - 96.0f, H * 0.54f);
 }
@@ -401,14 +401,15 @@ HudCrashAction HUD::hitTestCrashOverlay(double mouseX, double mouseY, int screen
     float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
     getCrashOverlayLayout(screenWidth, screenHeight, x, y, w, h);
 
-    const float btnY = y + h - 46.0f;
+    const float btnY = y + h - 44.0f;
     const float btnH = 30.0f;
-    const float btnW = (w - 60.0f) * 0.5f;
-    const float rX = x + 22.0f;
-    const float eX = x + w - 22.0f - btnW;
+    const float gap = 8.0f;
+    const float btnW = (w - 44.0f - 2.0f * gap) / 3.0f;
     if (my >= btnY && my <= btnY + btnH) {
-        if (mx >= rX && mx <= rX + btnW) return HudCrashAction::Restart;
-        if (mx >= eX && mx <= eX + btnW) return HudCrashAction::Exit;
+        const float localX = mx - (x + 22.0f);
+        if (localX >= 0.0f && localX <= btnW) return HudCrashAction::Restart;
+        if (localX >= btnW + gap && localX <= 2.0f * btnW + gap) return HudCrashAction::MainMenu;
+        if (localX >= 2.0f * (btnW + gap) && localX <= 3.0f * btnW + 2.0f * gap) return HudCrashAction::Exit;
     }
     return HudCrashAction::None;
 }
@@ -480,6 +481,31 @@ void HUD::render(int screenWidth, int screenHeight, const HudTelemetry& data, fl
     addRectOutline(cx - 46.0f, tapeY + 52.0f, 92.0f, 24.0f, 1.5f, hudCyan);
     std::snprintf(buf, sizeof(buf), "HDG %03d", ((static_cast<int>(std::round(data.headingDeg)) % 360) + 360) % 360);
     addTextCentered(buf, cx, tapeY + 54.0f, 0.82f, hudCyan);
+    if (data.f16CannonActive) {
+        const float boxX = cx + 58.0f;
+        const float boxH = data.f16ThreatTraining ? 61.0f : 42.0f;
+        const bool storesReady = data.f16FlareAmmo > 0 || data.f16ChaffAmmo > 0 || data.f16MissileAmmo > 0;
+        addRect(boxX, tapeY + 52.0f, 386.0f, boxH, panelBg);
+        addRectOutline(boxX, tapeY + 52.0f, 386.0f, boxH, 1.2f,
+                       (data.f16CannonAmmo > 0 && storesReady) ? hudDim : alertRed);
+        std::snprintf(buf, sizeof(buf), "M61 %03d | FLR %02d/%02d KP3 | CH %02d/%02d KP7 | MSL %02d/%02d",
+                      data.f16CannonAmmo, data.f16FlareAmmo, data.f16FlareCapacity,
+                      data.f16ChaffAmmo, data.f16ChaffCapacity,
+                      data.f16MissileAmmo, data.f16MissileCapacity);
+        addText(buf, boxX + 8.0f, tapeY + 55.0f, 0.44f,
+                (data.f16FlareAmmo > 0 || data.f16ChaffAmmo > 0) ? warnAmber : alertRed);
+        const std::string mslLine = std::string("MSL LAUNCH KP. | ") + data.f16MissileStatus + " | KP1 LOAD";
+        addText(mslLine, boxX + 8.0f, tapeY + 73.0f, 0.43f,
+                data.f16MissileAmmo > 0 ? hudCyan : alertRed);
+        if (data.f16ThreatTraining) {
+            const char* threatText = data.f16ThreatActive
+                ? (data.f16ThreatRadarGuided ? "TRAINER ON  |  RADAR INBOUND - RELEASE CHAFF"
+                                             : "TRAINER ON  |  IR INBOUND - RELEASE FLARE")
+                : "TRAINER ON  |  STANDBY - KP9 TO DISABLE";
+            addText(threatText, boxX + 8.0f, tapeY + 92.0f, 0.43f,
+                    data.f16ThreatActive ? alertRed : hudCyan);
+        }
+    }
 
     // ------------------------------------------------------------------------
     // 2. Center Artificial Horizon & Pitch Ladder
@@ -1180,9 +1206,37 @@ void HUD::render(int screenWidth, int screenHeight, const HudTelemetry& data, fl
     }
 
     // ------------------------------------------------------------------------
-    // 8B. Aircraft Crashed Summary Overlay (with Restart Flight & Exit)
+    // 8A. Pause Menu (ESC in flight): Resume, Restart Flight, Exit
     // ------------------------------------------------------------------------
-    if (data.crashed && !data.settingsMenuOpen) {
+    if (data.pauseMenuOpen && !data.crashed) {
+        const float pw = std::min(420.0f, W - 60.0f);
+        const float ph = 236.0f;
+        const float px = (W - pw) * 0.5f;
+        const float py = (H - ph) * 0.5f;
+        addRect(0.0f, 0.0f, W, H, glm::vec4(0.01f, 0.02f, 0.03f, 0.45f));
+        addRect(px, py, pw, ph, glm::vec4(0.02f, 0.07f, 0.11f, 0.94f));
+        addRectOutline(px, py, pw, ph, 2.0f, hudCyan);
+        addTextCentered("PAUSED", px + pw * 0.5f, py + 16.0f, 1.05f, hudCyan);
+        addLine(px + 18.0f, py + 50.0f, px + pw - 18.0f, py + 50.0f, 1.2f, hudDim);
+
+        const char* kOptions[3] = { "RESUME", "RESTART FLIGHT", "EXIT SIMULATOR" };
+        const char* kHints[3] = { "BACK TO THE COCKPIT [ESC]", "RESPAWN AT THE START STATE [ENTER]",
+                                  "CLOSE THE SIMULATOR [ENTER]" };
+        for (int i = 0; i < 3; ++i) {
+            const float rowY = py + 66.0f + static_cast<float>(i) * 48.0f;
+            const bool sel = (i == data.pauseMenuSelection);
+            addRect(px + 20.0f, rowY, pw - 40.0f, 38.0f, sel ? activePillBg : panelBg);
+            addRectOutline(px + 20.0f, rowY, pw - 40.0f, 38.0f, sel ? 1.8f : 1.0f,
+                           sel ? hudCyan : hudDim);
+            addText(kOptions[i], px + 34.0f, rowY + 10.0f, 0.80f, sel ? hudCyan : hudGreen);
+            addText(kHints[i], px + 34.0f, rowY + 26.0f, 0.50f, hudDim);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 8B. Aircraft Crashed Summary Overlay
+    // ------------------------------------------------------------------------
+    if (data.crashed && !data.settingsMenuOpen && !data.pauseMenuOpen) {
         float ox = 0.0f, oy = 0.0f, ow = 0.0f, oh = 0.0f;
         getCrashOverlayLayout(screenWidth, screenHeight, ox, oy, ow, oh);
         addRect(ox, oy, ow, oh, glm::vec4(0.08f, 0.02f, 0.03f, 0.86f));
@@ -1198,19 +1252,22 @@ void HUD::render(int screenWidth, int screenHeight, const HudTelemetry& data, fl
                       data.crashImpactSpeedKts);
         addTextCentered(buf, ox + ow * 0.5f, oy + 92.0f, 0.70f, hudCyan);
 
-        const float btnY = oy + oh - 46.0f;
+        const float btnY = oy + oh - 44.0f;
         const float btnH = 30.0f;
-        const float btnW = (ow - 60.0f) * 0.5f;
-        const float rX = ox + 22.0f;
-        const float eX = ox + ow - 22.0f - btnW;
-
-        addRect(rX, btnY, btnW, btnH, activePillBg);
-        addRectOutline(rX, btnY, btnW, btnH, 1.6f, hudGreen);
-        addTextCentered("[ENTER] RESTART FLIGHT", rX + btnW * 0.5f, btnY + 6.0f, 0.70f, hudGreen);
-
-        addRect(eX, btnY, btnW, btnH, glm::vec4(0.22f, 0.05f, 0.05f, 0.88f));
-        addRectOutline(eX, btnY, btnW, btnH, 1.6f, alertRed);
-        addTextCentered("[ESC] EXIT", eX + btnW * 0.5f, btnY + 6.0f, 0.70f, alertRed);
+        const float gap = 8.0f;
+        const float btnW = (ow - 44.0f - 2.0f * gap) / 3.0f;
+        const float xs[3] = { ox + 22.0f, ox + 22.0f + btnW + gap, ox + 22.0f + 2.0f * (btnW + gap) };
+        const char* labels[3] = { "RESTART FLIGHT", "MAIN MENU", "EXIT" };
+        const char* hints[3] = { "SAME START", "CHANGE AIRCRAFT / START", "CLOSE SIMULATOR" };
+        const glm::vec4 normal[3] = { hudGreen, hudCyan, alertRed };
+        for (int i = 0; i < 3; ++i) {
+            const bool hovered = data.crashMenuHover == i + 1;
+            const glm::vec4 border = hovered ? glm::vec4(1.0f, 0.80f, 0.30f, 1.0f) : normal[i];
+            addRect(xs[i], btnY, btnW, btnH, hovered ? activePillBg : panelBg);
+            addRectOutline(xs[i], btnY, btnW, btnH, hovered ? 2.2f : 1.3f, border);
+            addTextCentered(labels[i], xs[i] + btnW * 0.5f, btnY + 4.0f, 0.62f, border);
+            addTextCentered(hints[i], xs[i] + btnW * 0.5f, btnY + 18.0f, 0.37f, hudDim);
+        }
     }
 
     if (data.cockpitView && !data.cockpitHoverHint.empty() && !data.settingsMenuOpen && !data.crashed) {

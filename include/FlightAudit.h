@@ -55,6 +55,24 @@ bool runFullIntegrationAudit(Terrain& terrain,
                              City& city,
                              const std::string& screenshotDir = "");
 
+// Airbus A320neo aircraft-specific verification (--verify-a320): runs every check against the
+// real A320neo catalog spec and model (engines, throttle, gear, flaps, controls, lights,
+// autopilot/FCU targets, takeoff, climb, cruise, ILS approach, landing, rollout and shutdown).
+// NOTE: runFullIntegrationAudit() above uses the default twinjet spec, not the A320neo.
+bool runA320Verification(Terrain& terrain, City& city);
+
+// Cessna 172 Skyhawk aircraft-specific verification (--verify-c172): checks the piston-prop
+// spec/model, engine start/stop, throttle/prop RPM response, fuel burn, flaps and overspeed
+// protection, flight controls, brakes and parking brake, takeoff, climb, cruise, no-autopilot
+// behaviour, manual approach/touchdown, rollout/shutdown, cockpit telemetry/interior, cameras
+// (pilot, copilot, cabin, head-look, exterior orbit) and the piston audio synthesis.
+bool runC172Verification(Terrain& terrain, City& city);
+
+// Cross-aircraft regression (--verify-aircraft <id>): takeoff, climb, cruise, autopilot
+// engage/disengage, ILS (or manual) approach, touchdown, touchdown speed, gear integrity and
+// rollout for one catalog aircraft (bizjet, b737, a320, c172, f16).
+bool runAircraftRegression(const std::string& id, Terrain& terrain, City& city);
+
 // Benchmarks real OpenGL 3.3 Core rendering on active GPU/RAM across Quality presets,
 // Resolutions, MSAA, Shadow Cascades, Day/Night & 6 Weather states, and Chase/Cockpit camera.
 bool runHardwareBenchmark(BenchmarkRenderContext& ctx,

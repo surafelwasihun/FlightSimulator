@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Aircraft.h"
+#include "BirdSystem.h"
 #include "Collision.h"
 
 #include <glm/glm.hpp>
@@ -66,6 +67,12 @@ public:
                                    Aircraft& aircraft,
                                    bool crashModeEnabled,
                                    float deltaTime);
+
+    // Applies a resolved bird strike to the same health / engine / warning state.
+    // A single strike never forces a crash unless the airframe is already critical.
+    DamageEventOutput applyBirdStrike(const BirdStrikeEvent& strike,
+                                      Aircraft& aircraft,
+                                      bool crashModeEnabled);
 
     FlightDamageModifiers getFlightModifiers() const;
 

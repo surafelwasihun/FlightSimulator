@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GpwsTypes.h"
+#include "AircraftSpec.h"
 
 #include <glm/glm.hpp>
 
@@ -38,6 +39,9 @@ struct SoundSpatialSource {
 struct SoundFrameState {
     std::array<SoundEngineInput, 2> engines{}; // [0] = Left engine, [1] = Right engine
 
+    float enginePitchScale = 1.0f; // Airframe engine tone (piston props sit higher, big fans lower)
+    bool pistonProp = false;       // true = single piston-prop synthesis (Cessna 172), false = turbine fan synthesis
+    EngineSoundProfile soundProfile = EngineSoundProfile::BizjetTurbofan; // Per-aircraft engine sound character
     float airspeedMps = 95.0f;
     float verticalSpeedMps = 0.0f;
     float aglAltitudeM = 120.0f;
@@ -132,7 +136,13 @@ public:
     void triggerEngineStart(int engineIdx);
     void triggerEngineShutdown(int engineIdx);
     void triggerEngineFailure(int engineIdx);
+    void triggerF16CannonShot();
+    void triggerF16FlareRelease();
+    void triggerF16ChaffRelease();
+    void triggerF16MissileLaunch();
+    void triggerF16MissileExplosion();
     void triggerThunder(float panMinus1ToPlus1, float strength);
+    void triggerBirdStrike(float severity01, bool engineHit, float panMinus1ToPlus1 = 0.0f);
     void triggerGpwsCallout(GpwsWarningType type);
 
     // Deterministic synchronous PCM mixer block synthesis (used both by waveOut feeder & offline tests)
@@ -168,7 +178,14 @@ private:
         WarningOverspeed,
         WarningLowFuel,
         WarningEngineFail,
-        WarningCollision
+        WarningCollision,
+        BirdImpact,
+        F16CannonBurst,
+        F16FlareRelease,
+        F16ChaffRelease,
+        F16MissileLaunch,
+        F16MissileExplosion,
+        AfterburnerKick
     };
 
     struct ActiveOneShot {
@@ -187,6 +204,7 @@ private:
         double fanPhase = 0.0;
         double compressorPhase = 0.0;
         double starterPhase = 0.0;
+        double lfoPhase = 0.0;
         float smoothedSpool = 0.42f;
         float lastFreqHz = 60.0f;
     };
@@ -255,6 +273,7 @@ private:
     float m_trafficLp = 0.0f;
     float m_canopyLpL = 0.0f;
     float m_canopyLpR = 0.0f;
+    float m_engRoarLp = 0.0f; // Low-passed jet roar / afterburner rumble noise state
 
     // Anti-spam cooldown timers (main thread & audio state)
     float m_warningCooldown = 0.0f;
@@ -266,6 +285,8 @@ private:
     float m_overspeedCooldown = 0.0f;
     float m_lowFuelCooldown = 0.0f;
     float m_engFailCooldown = 0.0f;
+    float m_afterburnerCooldown = 0.0f;
+    float m_prevAfterburner = 0.0f;
     float m_prevLightningFlash = 0.0f;
     bool m_prevGrounded = false;
     int m_prevFlapNotch = 0;

@@ -307,6 +307,12 @@ bool GraphicsSettings::loadFromFile(const std::string& path) {
         } else if (key == "resolutionIndex") {
             resolutionIndex = std::clamp(std::atoi(val.c_str()), 0, 2);
             loadedAny = true;
+        } else if (key == "glassEffectsLevel") {
+            glassEffectsLevel = std::clamp(std::atoi(val.c_str()), 0, 2);
+            loadedAny = true;
+        } else if (key == "aeroEffectsLevel") {
+            aeroEffectsLevel = std::clamp(std::atoi(val.c_str()), 0, 2);
+            loadedAny = true;
         } else if (key == "audioMuted") {
             audioMuted = (val != "0" && val != "false" && val != "OFF" && val != "off");
             loadedAny = true;
@@ -352,6 +358,20 @@ bool GraphicsSettings::loadFromFile(const std::string& path) {
         } else if (key == "extLightBeacon") {
             extLightBeacon = (val != "0" && val != "false" && val != "OFF" && val != "off");
             loadedAny = true;
+        } else if (key == "lastAircraft") {
+            lastAircraftId = val;
+            loadedAny = true;
+        } else if (key == "startPositionMode") {
+            // 0=Parked, 1=Runway, 2=Airborne; any other value resolves to Parked.
+            const int loadedMode = std::atoi(val.c_str());
+            startPositionMode = (loadedMode >= 0 && loadedMode <= 2) ? loadedMode : 0;
+            loadedAny = true;
+        } else if (key == "airborneStartAltitudeM") {
+            airborneStartAltitudeM = std::clamp(static_cast<float>(std::atof(val.c_str())), 500.0f, 12000.0f);
+            loadedAny = true;
+        } else if (key == "airborneStartSpeedKts") {
+            airborneStartSpeedKts = std::clamp(static_cast<float>(std::atof(val.c_str())), 80.0f, 600.0f);
+            loadedAny = true;
         }
     }
     markCustomIfModified();
@@ -373,6 +393,8 @@ bool GraphicsSettings::saveToFile(const std::string& path) const {
     out << "weatherEffectsLevel=" << weatherEffectsLevel << "\n";
     out << "vegetationDensityLevel=" << vegetationDensityLevel << "\n";
     out << "resolutionIndex=" << resolutionIndex << "\n";
+    out << "glassEffectsLevel=" << glassEffectsLevel << "\n";
+    out << "aeroEffectsLevel=" << aeroEffectsLevel << "\n";
     out << "audioMuted=" << (audioMuted ? 1 : 0) << "\n";
     out << "masterVolume=" << masterVolume << "\n";
     out << "engineVolume=" << engineVolume << "\n";
@@ -388,5 +410,9 @@ bool GraphicsSettings::saveToFile(const std::string& path) const {
     out << "extLightNav=" << (extLightNav ? 1 : 0) << "\n";
     out << "extLightStrobe=" << (extLightStrobe ? 1 : 0) << "\n";
     out << "extLightBeacon=" << (extLightBeacon ? 1 : 0) << "\n";
+    out << "lastAircraft=" << lastAircraftId << "\n";
+    out << "startPositionMode=" << std::clamp(startPositionMode, 0, 2) << "\n";
+    out << "airborneStartAltitudeM=" << airborneStartAltitudeM << "\n";
+    out << "airborneStartSpeedKts=" << airborneStartSpeedKts << "\n";
     return out.good();
 }

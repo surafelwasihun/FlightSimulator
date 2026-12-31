@@ -158,6 +158,7 @@ void SoundSystem::update(float deltaTime) {
     m_overspeedCooldown = std::max(0.0f, m_overspeedCooldown - dt);
     m_lowFuelCooldown = std::max(0.0f, m_lowFuelCooldown - dt);
     m_engFailCooldown = std::max(0.0f, m_engFailCooldown - dt);
+    m_afterburnerCooldown = std::max(0.0f, m_afterburnerCooldown - dt);
     for (float& cd : m_gpwsTypeCooldowns) {
         cd = std::max(0.0f, cd - dt);
     }
@@ -173,6 +174,23 @@ void SoundSystem::updateFrameState(const SoundFrameState& state, float deltaTime
         m_thunderCooldown = 2.6f;
     }
     m_prevLightningFlash = state.lightningFlash;
+
+    // Fighter jet afterburner light-off detection (edge triggered on high throttle with a hot engine)
+    if (state.soundProfile == EngineSoundProfile::FighterJet && !state.pistonProp) {
+        const bool abOn = state.engines[0].phase == SoundEnginePhase::Running &&
+                          state.engines[0].spool01 > 0.80f && state.engines[0].throttle01 > 0.78f;
+        if (abOn && m_prevAfterburner < 0.5f && m_afterburnerCooldown <= 0.0f && !state.muted) {
+            ActiveOneShot s;
+            s.kind = OneShotKind::AfterburnerKick;
+            s.durationSec = 0.85f;
+            s.gain = 0.82f;
+            spawnOneShot(s);
+            m_afterburnerCooldown = 1.2f;
+        }
+        m_prevAfterburner = abOn ? 1.0f : 0.0f;
+    } else {
+        m_prevAfterburner = 0.0f;
+    }
 
     // Non-spamming prioritized flight warnings with explicit per-alert cadence
     if (!state.muted && !m_muted.load(std::memory_order_relaxed)) {
@@ -282,6 +300,56 @@ void SoundSystem::playImpactScrape(float intensity) {
     m_scrapeCooldown = 0.24f;
 }
 
+void SoundSystem::triggerF16CannonShot() {
+    if (m_muted.load(std::memory_order_relaxed)) return;
+    ActiveOneShot s;
+    s.kind = OneShotKind::F16CannonBurst;
+    s.durationSec = 0.075f;
+    s.gain = 0.42f;
+    s.pitchScale = 0.92f;
+    spawnOneShot(s);
+}
+
+void SoundSystem::triggerF16FlareRelease() {
+    if (m_muted.load(std::memory_order_relaxed)) return;
+    ActiveOneShot s;
+    s.kind = OneShotKind::F16FlareRelease;
+    s.durationSec = 0.17f;
+    s.gain = 0.48f;
+    s.pitchScale = 1.08f;
+    spawnOneShot(s);
+}
+
+void SoundSystem::triggerF16ChaffRelease() {
+    if (m_muted.load(std::memory_order_relaxed)) return;
+    ActiveOneShot s;
+    s.kind = OneShotKind::F16ChaffRelease;
+    s.durationSec = 0.14f;
+    s.gain = 0.38f;
+    s.pitchScale = 0.92f;
+    spawnOneShot(s);
+}
+
+void SoundSystem::triggerF16MissileLaunch() {
+    if (m_muted.load(std::memory_order_relaxed)) return;
+    ActiveOneShot s;
+    s.kind = OneShotKind::F16MissileLaunch;
+    s.durationSec = 1.10f;
+    s.gain = 0.62f;
+    s.pitchScale = 1.00f;
+    spawnOneShot(s);
+}
+
+void SoundSystem::triggerF16MissileExplosion() {
+    if (m_muted.load(std::memory_order_relaxed)) return;
+    ActiveOneShot s;
+    s.kind = OneShotKind::F16MissileExplosion;
+    s.durationSec = 1.35f;
+    s.gain = 0.92f;
+    s.isWarningChannel = true;
+    spawnOneShot(s);
+}
+
 void SoundSystem::playCollisionWarningTone() {
     if (m_muted.load(std::memory_order_relaxed) || m_warningCooldown > 0.0f) return;
     ActiveOneShot s;
@@ -362,6 +430,18 @@ void SoundSystem::triggerEngineFailure(int engineIdx) {
     s.durationSec = 0.92f;
     s.gain = 0.92f;
     s.pan = (engineIdx == 0) ? -0.32f : 0.32f;
+    s.isWarningChannel = true;
+    spawnOneShot(s);
+}
+
+void SoundSystem::triggerBirdStrike(float severity01, bool engineHit, float panMinus1ToPlus1) {
+    if (m_muted.load(std::memory_order_relaxed)) return;
+    ActiveOneShot s;
+    s.kind = OneShotKind::BirdImpact;
+    s.durationSec = engineHit ? 0.62f : 0.34f;
+    s.gain = std::clamp(0.45f + severity01 * 0.55f, 0.35f, 1.0f);
+    s.pitchScale = engineHit ? 0.82f : 1.0f;
+    s.pan = std::clamp(panMinus1ToPlus1, -1.0f, 1.0f);
     s.isWarningChannel = true;
     spawnOneShot(s);
 }
@@ -616,6 +696,9 @@ AudioChannelSnapshot SoundSystem::renderMixBlock(float* interleavedStereoOut, si
     m_synthState.snowIntensity      += (targetSnapshot.snowIntensity - m_synthState.snowIntensity) * blockSmooth;
     m_synthState.windSpeedMps       += (targetSnapshot.windSpeedMps - m_synthState.windSpeedMps) * blockSmooth;
     m_synthState.turbulenceStrength += (targetSnapshot.turbulenceStrength - m_synthState.turbulenceStrength) * blockSmooth;
+    m_synthState.pistonProp         = targetSnapshot.pistonProp;
+    m_synthState.soundProfile       = targetSnapshot.soundProfile;
+    m_synthState.enginePitchScale   = targetSnapshot.enginePitchScale;
     m_synthState.cockpitView        = targetSnapshot.cockpitView;
     m_synthState.grounded           = targetSnapshot.grounded;
     m_synthState.braking            = targetSnapshot.braking;
@@ -649,15 +732,46 @@ AudioChannelSnapshot SoundSystem::renderMixBlock(float* interleavedStereoOut, si
     double sumSqL = 0.0, sumSqR = 0.0;
     double sumSqEng = 0.0, sumSqWind = 0.0, sumSqWx = 0.0, sumSqEnvL = 0.0, sumSqEnvR = 0.0, sumSqWarn = 0.0;
 
-    // Speed norm [0..1+] & filter alphas
-    const float spdNorm = std::clamp(m_synthState.airspeedMps / 195.0f, 0.0f, 1.35f);
+    // Speed norm [0..1+] & filter alphas (piston props fly at much lower speeds than jets,
+    // so their wind/cabin noise saturates on a 70 m/s scale instead of 195 m/s).
+    const float spdNorm = std::clamp(m_synthState.airspeedMps / (m_synthState.pistonProp ? 70.0f : 195.0f), 0.0f, 1.35f);
     const float windAlpha = std::clamp(0.025f + spdNorm * 0.22f + (m_synthState.windSpeedMps / 45.0f) * 0.06f, 0.025f, 0.34f);
     const float canopyAlpha = m_synthState.cockpitView ? 0.16f : 0.86f;
     const float externalScale = m_synthState.cockpitView ? 0.56f : 1.00f;
 
+    // ---- Per-aircraft engine sound character (set from the airframe's EngineSoundProfile) ----
+    const EngineSoundProfile prof = m_synthState.soundProfile;
+    const bool pistonMode  = m_synthState.pistonProp || prof == EngineSoundProfile::PistonProp;
+    const bool fighterMode = !pistonMode && prof == EngineSoundProfile::FighterJet;
+    const bool b737Mode    = !pistonMode && prof == EngineSoundProfile::Airliner737;
+    const bool a320Mode    = !pistonMode && prof == EngineSoundProfile::AirlinerA320;
+    const bool singleEngine = pistonMode || fighterMode; // no left/right engine pair
+    // Business jet (default): small high-speed turbofans -> tight high-pitched whine, light blast.
+    float coreMul = 1.15f, fanMul = 1.25f, compMul = 1.35f;
+    float coreLvl = 0.15f, fanLvl0 = 0.07f, fanLvl1 = 0.17f, whineLvl0 = 0.035f, whineLvl1 = 0.100f;
+    float blastLvl0 = 0.05f, blastLvl1 = 0.18f, roarLvl = 0.08f, buzzDepth = 0.0f, runLvl0 = 0.13f, runLvl1 = 0.46f;
+    if (b737Mode) {
+        // Large high-bypass turbofans: deep core rumble, low buzzsaw fan growl, heavy jet blast.
+        coreMul = 0.82f; fanMul = 0.94f; compMul = 0.86f;
+        coreLvl = 0.20f; fanLvl0 = 0.08f; fanLvl1 = 0.20f; whineLvl0 = 0.030f; whineLvl1 = 0.075f;
+        blastLvl0 = 0.10f; blastLvl1 = 0.32f; roarLvl = 0.22f; buzzDepth = 0.34f; runLvl0 = 0.15f; runLvl1 = 0.50f;
+    } else if (a320Mode) {
+        // Large high-bypass turbofans: brighter, smoother fan whine with moderate blast.
+        coreMul = 0.90f; fanMul = 1.08f; compMul = 1.12f;
+        coreLvl = 0.15f; fanLvl0 = 0.07f; fanLvl1 = 0.18f; whineLvl0 = 0.040f; whineLvl1 = 0.115f;
+        blastLvl0 = 0.075f; blastLvl1 = 0.24f; roarLvl = 0.15f; buzzDepth = 0.14f; runLvl0 = 0.13f; runLvl1 = 0.47f;
+    } else if (fighterMode) {
+        // Afterburning fighter turbofan: strong high-pitch turbine whine with deep roar.
+        coreMul = 0.86f; fanMul = 1.02f; compMul = 1.55f;
+        coreLvl = 0.16f; fanLvl0 = 0.07f; fanLvl1 = 0.17f; whineLvl0 = 0.055f; whineLvl1 = 0.150f;
+        blastLvl0 = 0.12f; blastLvl1 = 0.40f; roarLvl = 0.26f; buzzDepth = 0.0f; runLvl0 = 0.15f; runLvl1 = 0.52f;
+    }
+
     for (size_t i = 0; i < frameCount; ++i) {
         const float wNoise1 = nextNoise(m_rngState);
         const float wNoise2 = nextNoise(m_rngState);
+        // Low-passed broadband noise used for deep jet roar and afterburner rumble
+        m_engRoarLp += (wNoise2 - m_engRoarLp) * 0.05f;
 
         // 1. Twin-Engine Synthesis ([0] Left, [1] Right)
         float engL = 0.0f;
@@ -672,24 +786,88 @@ AudioChannelSnapshot SoundSystem::renderMixBlock(float* interleavedStereoOut, si
             osc.smoothedSpool += (targetSp - osc.smoothedSpool) * 0.0012f;
 
             const float sp = osc.smoothedSpool;
-            const float coreHz = 46.0f + sp * 88.0f;
-            const float fanHz  = 112.0f + sp * 275.0f;
-            const float compHz = 490.0f + sp * 1380.0f;
+            const float pitchScale = std::clamp(m_synthState.enginePitchScale, 0.25f, 4.0f);
+            if (singleEngine && idx != 0u) {
+                continue; // single-engine airframes: no second engine voice
+            }
+            if (pistonMode) {
+                // Piston-prop synthesis (Cessna 172): 4-cylinder firing frequency (21..80 Hz at
+                // 650..2400 RPM) with a characteristic idle lope, two-blade propeller thrum,
+                // prop-wash chopped exhaust noise and starter crank chug. No turbine whine.
+                osc.lfoPhase = wrapPhase(osc.lfoPhase + kTwoPi * 9.0 / static_cast<double>(kSampleRate));
+                const float idleLope = std::max(0.0f, 1.0f - sp * 4.0f);
+                const float rpmLope = static_cast<float>(std::sin(osc.lfoPhase)) * 16.0f * idleLope;
+                const float rpm = (ein.phase == SoundEnginePhase::Off || ein.phase == SoundEnginePhase::Failed)
+                    ? 0.0f : (650.0f + 1750.0f * sp + rpmLope);
+                const float fireHz = std::max(6.0f, (rpm / 60.0f) * 2.0f);
+                const float propHz = fireHz * 0.5f;
+                osc.lastFreqHz = fireHz;
+                osc.corePhase = wrapPhase(osc.corePhase + kTwoPi * static_cast<double>(fireHz) / static_cast<double>(kSampleRate));
+                osc.fanPhase  = wrapPhase(osc.fanPhase  + kTwoPi * static_cast<double>(propHz) / static_cast<double>(kSampleRate));
+
+                float eSample = 0.0f;
+                if (ein.phase == SoundEnginePhase::Running || ein.phase == SoundEnginePhase::Starting || ein.phase == SoundEnginePhase::Shutdown) {
+                    const float firing = static_cast<float>(std::sin(osc.corePhase) + 0.50 * std::sin(osc.corePhase * 2.0) + 0.30 * std::sin(osc.corePhase * 3.0) + 0.16 * std::sin(osc.corePhase * 4.0));
+                    const float pulse  = 0.5f + 0.5f * static_cast<float>(std::sin(osc.corePhase));
+                    const float thrum  = static_cast<float>(std::sin(osc.fanPhase) + 0.32 * std::sin(osc.fanPhase * 2.0) + 0.16 * std::sin(osc.fanPhase * 3.0) + 0.08 * std::sin(osc.fanPhase * 4.0));
+                    const float propWash = 0.5f + 0.5f * static_cast<float>(std::sin(osc.fanPhase));
+                    const float exhaust = wNoise1 * (0.45f + 0.35f * pulse + 0.20f * propWash);
+                    float runLevel = 0.20f + 0.40f * sp;
+                    float mix = firing * (0.30f + 0.10f * sp) + thrum * (0.15f + 0.15f * sp) + exhaust * (0.10f + 0.16f * sp);
+                    if (ein.phase == SoundEnginePhase::Starting) {
+                        // Starter motor whine-down and uneven crank chug until the engine catches
+                        osc.starterPhase = wrapPhase(osc.starterPhase + kTwoPi * static_cast<double>(10.0f + 26.0f * sp) / static_cast<double>(kSampleRate));
+                        const float catch01 = std::clamp(sp / 0.24f, 0.0f, 1.0f);
+                        const float chug = static_cast<float>(std::sin(osc.starterPhase)) * (0.5f + 0.5f * static_cast<float>(std::sin(osc.corePhase * 0.5)));
+                        mix = mix * (0.35f + 0.65f * catch01) + chug * 0.34f * (1.0f - 0.55f * catch01);
+                        runLevel *= 0.85f;
+                    } else if (ein.phase == SoundEnginePhase::Shutdown) {
+                        // Wind-down: firing fades with the spool and the last coughs die out
+                        const float fade = std::clamp(sp / 0.25f, 0.0f, 1.0f);
+                        mix *= fade;
+                        runLevel *= 0.90f;
+                    }
+                    float rough = 1.0f;
+                    if (ein.health01 < 0.72f) {
+                        rough = 0.62f + 0.38f * static_cast<float>(std::sin(osc.corePhase * 0.25)) + 0.25f * wNoise2 * (1.0f - ein.health01);
+                    }
+                    eSample = mix * runLevel * rough * 1.35f;
+                } else if (ein.phase == SoundEnginePhase::Failed && m_synthState.airspeedMps > 12.0f) {
+                    // Windmilling propeller: slow blade thrum with airflow noise
+                    const float wm = static_cast<float>(std::sin(osc.fanPhase * 0.20)) * 0.07f * std::min(1.0f, spdNorm);
+                    eSample = wm + wNoise1 * 0.045f * spdNorm;
+                }
+                float pL = 0.0f, pR = 0.0f;
+                panStereo(0.0f, pL, pR);
+                const float scaled = eSample * engineGain;
+                engL += scaled * pL;
+                engR += scaled * pR;
+                engMonoEnergy += std::abs(scaled) * 0.5f;
+                continue;
+            }
+            const float coreHz = (46.0f + sp * 88.0f) * coreMul * pitchScale;
+            const float fanHz  = (112.0f + sp * 275.0f) * fanMul * pitchScale;
+            const float compHz = (490.0f + sp * 1380.0f) * compMul * pitchScale;
             osc.lastFreqHz = coreHz + fanHz * 0.35f;
 
             osc.corePhase       = wrapPhase(osc.corePhase       + kTwoPi * static_cast<double>(coreHz) / static_cast<double>(kSampleRate));
             osc.fanPhase        = wrapPhase(osc.fanPhase        + kTwoPi * static_cast<double>(fanHz)  / static_cast<double>(kSampleRate));
             osc.compressorPhase = wrapPhase(osc.compressorPhase + kTwoPi * static_cast<double>(compHz) / static_cast<double>(kSampleRate));
-            osc.starterPhase    = wrapPhase(osc.starterPhase    + kTwoPi * static_cast<double>(260.0f + sp * 420.0f) / static_cast<double>(kSampleRate));
+            osc.starterPhase    = wrapPhase(osc.starterPhase    + kTwoPi * static_cast<double>((260.0f + sp * 420.0f) * pitchScale) / static_cast<double>(kSampleRate));
 
             float eSample = 0.0f;
             if (ein.phase == SoundEnginePhase::Running || ein.phase == SoundEnginePhase::Starting || ein.phase == SoundEnginePhase::Shutdown) {
                 const float coreWave = static_cast<float>(std::sin(osc.corePhase) + 0.42 * std::sin(osc.corePhase * 2.0) + 0.22 * std::sin(osc.corePhase * 3.0));
-                const float fanWave  = static_cast<float>(std::sin(osc.fanPhase) + 0.35 * std::sin(osc.fanPhase * 2.0));
-                const float n2Whine  = static_cast<float>(std::sin(osc.compressorPhase)) * (0.04f + 0.08f * sp);
-                const float jetBlast = wNoise1 * (0.08f + 0.26f * sp * sp);
+                float fanWave  = static_cast<float>(std::sin(osc.fanPhase) + 0.35 * std::sin(osc.fanPhase * 2.0));
+                if (buzzDepth > 0.001f) {
+                    // Buzzsaw fan growl: blade-pass tone amplitude-modulated at the low-pressure shaft rate
+                    fanWave *= 1.0f + buzzDepth * static_cast<float>(std::sin(osc.corePhase * 0.5));
+                }
+                const float n2Whine  = static_cast<float>(std::sin(osc.compressorPhase)) * (whineLvl0 + whineLvl1 * sp);
+                const float jetBlast = wNoise1 * (blastLvl0 + blastLvl1 * sp * sp);
+                const float coreRoar = m_engRoarLp * roarLvl * 3.0f * (0.35f + 0.65f * sp);
 
-                float runLevel = 0.14f + 0.48f * sp;
+                float runLevel = runLvl0 + runLvl1 * sp;
                 if (ein.phase == SoundEnginePhase::Starting) {
                     const float starterSwirl = static_cast<float>(std::sin(osc.starterPhase)) * 0.14f;
                     eSample += starterSwirl;
@@ -705,15 +883,28 @@ AudioChannelSnapshot SoundSystem::renderMixBlock(float* interleavedStereoOut, si
                     rough = stutter + 0.25f * wNoise2 * (1.0f - ein.health01);
                 }
 
-                eSample += (coreWave * 0.18f + fanWave * (0.08f + 0.18f * sp) + n2Whine + jetBlast) * runLevel * rough;
+                eSample += (coreWave * coreLvl + fanWave * (fanLvl0 + fanLvl1 * sp) + n2Whine + jetBlast + coreRoar) * runLevel * rough;
+
+                if (fighterMode && idx == 0u) {
+                    // F-16 afterburner: lights above ~76% throttle once the engine is spooled up,
+                    // adding a low throb, heavy rumble and high-frequency crackle.
+                    const float ab = std::clamp((std::min(ein.throttle01, sp) - 0.76f) / 0.13f, 0.0f, 1.0f);
+                    if (ab > 0.001f) {
+                        const float throb = static_cast<float>(std::sin(osc.corePhase * 0.5) + 0.35 * std::sin(osc.corePhase * 1.5));
+                        const float crackleGate = 0.55f + 0.45f * static_cast<float>(std::sin(osc.corePhase * 3.1 + 1.3));
+                        const float crackle = (wNoise2 - m_engRoarLp) * crackleGate * 0.11f;
+                        eSample += (m_engRoarLp * 2.2f + throb * 0.11f + crackle) * ab * (0.55f + 0.45f * sp);
+                    }
+                }
             } else if (ein.phase == SoundEnginePhase::Failed && m_synthState.airspeedMps > 20.0f) {
                 // Aerodynamic windmilling fan rattle
                 const float wm = static_cast<float>(std::sin(osc.fanPhase * 0.55)) * 0.06f * std::min(1.0f, spdNorm);
                 eSample += (wm + wNoise1 * 0.04f * spdNorm);
             }
 
-            const float pan = (idx == 0u) ? (m_synthState.cockpitView ? -0.14f : -0.26f)
-                                          : (m_synthState.cockpitView ?  0.14f :  0.26f);
+            const float pan = fighterMode ? 0.0f
+                : ((idx == 0u) ? (m_synthState.cockpitView ? -0.14f : -0.26f)
+                               : (m_synthState.cockpitView ?  0.14f :  0.26f));
             float pL = 0.0f, pR = 0.0f;
             panStereo(pan, pL, pR);
             const float scaled = eSample * engineGain;
@@ -750,11 +941,17 @@ AudioChannelSnapshot SoundSystem::renderMixBlock(float* interleavedStereoOut, si
             }
         }
 
-        // Internal cockpit avionics/ECS airflow fan
+        // Internal cockpit avionics/ECS airflow fan. Piston and fighter cockpits sit right next to
+        // their single engine, so part of the engine sound reaches the pilot directly (Cessna 172
+        // and F-16 are loud inside; airliner cabins keep the canopy-muffled mix only).
         m_cockpitFanPhase = wrapPhase(m_cockpitFanPhase + kTwoPi * 118.0 / static_cast<double>(kSampleRate));
-        const float cockpitInternal = m_synthState.cockpitView
+        float cockpitInternal = m_synthState.cockpitView
             ? ((static_cast<float>(std::sin(m_cockpitFanPhase)) * 0.018f + m_windLp2 * (0.04f + 0.12f * spdNorm)) * ckpGain + mechSound * (0.7f + 0.3f * ckpGain))
             : (mechSound * 0.45f);
+        if (m_synthState.cockpitView && singleEngine) {
+            const float directEngine = (pistonMode ? 0.42f : 0.34f) * ckpGain;
+            cockpitInternal += 0.5f * (engL + engR) * directEngine;
+        }
 
         const float flightAirL = (airWindBase + turbRumble + groundSound) * envGain;
         const float flightAirR = (airWindBase * 0.96f + m_windLp1 * 0.03f * spdNorm + turbRumble + groundSound) * envGain;
@@ -801,6 +998,51 @@ AudioChannelSnapshot SoundSystem::renderMixBlock(float* interleavedStereoOut, si
             float sampleVal = 0.0f;
 
             switch (s.kind) {
+            case OneShotKind::F16CannonBurst: {
+                const float env = std::exp(-t * 48.0f);
+                const float crack = wNoise1 * 0.70f + wNoise2 * 0.34f;
+                const float body = static_cast<float>(std::sin(kTwoPi * 720.0f * s.pitchScale * t)) * 0.30f;
+                sampleVal = (crack + body) * env * s.gain;
+                break;
+            }
+            case OneShotKind::F16FlareRelease: {
+                const float env = std::exp(-t * 25.0f);
+                const float thump = static_cast<float>(std::sin(kTwoPi * 118.0f * s.pitchScale * t)) * 0.34f;
+                const float puff = m_windLp1 * 0.35f + wNoise1 * 0.28f;
+                sampleVal = (thump + puff) * env * s.gain;
+                break;
+            }
+            case OneShotKind::F16ChaffRelease: {
+                const float snapA = std::exp(-t * 78.0f);
+                const float delayed = std::max(0.0f, t - 0.035f);
+                const float snapB = std::exp(-delayed * 86.0f);
+                const float rattle = wNoise2 * (snapA * 0.34f + snapB * 0.19f);
+                const float clack = static_cast<float>(std::sin(kTwoPi * 410.0f * s.pitchScale * t)) * snapA * 0.26f;
+                sampleVal = (rattle + clack) * s.gain;
+                break;
+            }
+            case OneShotKind::F16MissileLaunch: {
+                const float env = std::sin(kPiF * std::min(u * 3.0f, 1.0f)) * (1.0f - u * 0.55f);
+                const float rush = wNoise1 * 0.55f + wNoise2 * 0.25f;
+                const float whistle = static_cast<float>(std::sin(kTwoPi * (900.0f - 620.0f * u) * s.pitchScale * t)) * 0.16f;
+                sampleVal = (rush * 0.75f + whistle) * env * s.gain;
+                break;
+            }
+            case OneShotKind::F16MissileExplosion: {
+                const float boom = static_cast<float>(std::sin(kTwoPi * (62.0f - 30.0f * u) * t)) * std::exp(-t * 3.0f);
+                const float blast = (m_turbLp * 0.70f + wNoise1 * 0.60f) * std::exp(-t * 2.8f);
+                sampleVal = (boom * 0.62f + blast * 0.70f) * s.gain;
+                break;
+            }
+            case OneShotKind::AfterburnerKick: {
+                // Afterburner light-off: sharp low thump followed by a swelling broadband roar
+                const float swell = std::min(1.0f, t / 0.075f);
+                const float tail = std::exp(-std::max(0.0f, t - 0.075f) * 3.6f);
+                const float thump = static_cast<float>(std::sin(kTwoPi * (95.0f - 38.0f * u) * t)) * std::exp(-t * 16.0f) * 0.60f;
+                const float roar = m_turbLp * 0.50f + m_engRoarLp * 2.4f + wNoise1 * 0.20f;
+                sampleVal = (thump + roar * swell * tail) * s.gain;
+                break;
+            }
             case OneShotKind::CrashExplosion: {
                 const float boom = static_cast<float>(std::sin(kTwoPi * (56.0f - 28.0f * u) * t)) * std::exp(-t * 2.8f);
                 const float blastNoise = (m_turbLp * 0.65f + wNoise1 * 0.55f) * std::exp(-t * 2.4f);
@@ -850,6 +1092,14 @@ AudioChannelSnapshot SoundSystem::renderMixBlock(float* interleavedStereoOut, si
                 const float bang = wNoise1 * std::exp(-t * 8.5f) * 0.68f +
                                    static_cast<float>(std::sin(kTwoPi * 72.0f * t)) * std::exp(-t * 6.0f) * 0.55f;
                 sampleVal = bang * s.gain;
+                break;
+            }
+            case OneShotKind::BirdImpact: {
+                // Wet thud + short metallic clang for an engine/nose ingest
+                const float thud = static_cast<float>(std::sin(kTwoPi * (88.0f * s.pitchScale) * t)) * std::exp(-t * 17.0f) * 0.62f;
+                const float body = wNoise1 * std::exp(-t * 20.0f) * 0.55f;
+                const float clang = static_cast<float>(std::sin(kTwoPi * 462.0f * t)) * std::exp(-t * 9.0f) * 0.24f;
+                sampleVal = (thud + body * 0.7f + (s.pitchScale < 0.95f ? clang : 0.0f)) * s.gain;
                 break;
             }
             case OneShotKind::ThunderClap: {

@@ -8,6 +8,9 @@ uniform vec3 uMoonDir;
 uniform vec3 uSunColor;
 uniform vec3 uSkyZenithColor;
 uniform vec3 uSkyHorizonColor;
+uniform vec3 uSunColorLin;
+uniform vec3 uSkyHorizonColorLin;
+uniform vec3 uSkyZenithColorLin;
 uniform float uStarVisibility;
 uniform float uNightFactor;
 uniform float uCloudCoverage;
@@ -83,9 +86,9 @@ void main() {
     vec3 sunDir = normalize(uSunDir);
     vec3 moonDir = normalize(uMoonDir);
 
-    vec3 zenithLin  = toLinear(uSkyZenithColor);
-    vec3 horizonLin = toLinear(uSkyHorizonColor);
-    vec3 sunColLin  = toLinear(min(uSunColor, vec3(1.0))) * max(max(uSunColor.r, max(uSunColor.g, uSunColor.b)), 1.0);
+    vec3 zenithLin  = uSkyZenithColorLin;
+    vec3 horizonLin = uSkyHorizonColorLin;
+    vec3 sunColLin  = uSunColorLin;
 
     // Rayleigh-like zenith to horizon scattering dome blended subtly with cubemap sky
     vec3 cubeSky = texture(uSkybox, dir).rgb;
@@ -137,7 +140,7 @@ void main() {
 
             if (cloudAlpha > 0.002) {
                 vec2 sunStep = sunDir.xz / max(abs(sunDir.y) + 0.35, 0.35) * 0.065;
-                float sunOccl = clamp((cNoise - fbmClouds(domeUv + sunStep, subOct)) * 3.1 + 0.5, 0.0, 1.0);
+                float sunOccl = clamp((cNoise - fbmClouds(domeUv + sunStep, min(subOct, 2))) * 3.1 + 0.5, 0.0, 1.0);
 
                 vec3 cloudTop = mix(vec3(0.956, 0.978, 1.000), sunColLin * 0.95, 0.32 + 0.38 * twilightMask);
                 vec3 cloudBot = mix(vec3(0.082, 0.112, 0.181), horizonLin * 0.72, 0.35);

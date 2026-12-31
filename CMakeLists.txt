@@ -47,6 +47,8 @@ set(SOURCES
     src/Terrain.cpp
     src/City.cpp
     src/Aircraft.cpp
+    src/AircraftCatalog.cpp
+    src/AircraftSelect.cpp
     src/Cockpit.cpp
     src/Camera.cpp
     src/Lighting.cpp
@@ -59,6 +61,9 @@ set(SOURCES
     src/Autopilot.cpp
     src/NavigationSystem.cpp
     src/IlsSystem.cpp
+    src/BirdSystem.cpp
+    src/GlassEffects.cpp
+    src/AeroEffects.cpp
     src/FlightAudit.cpp
     src/HUD.cpp
 )

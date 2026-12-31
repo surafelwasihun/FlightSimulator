@@ -1,0 +1,129 @@
+# Original procedural materials for the F-16C Fighting Falcon (project-owned, CC0)
+
+newmtl SkinGrayDark
+Ka 0.046 0.048 0.053
+Kd 0.228 0.242 0.264
+Ks 0.360 0.380 0.420
+Ke 0.000 0.000 0.000
+Ns 48.0
+d 1.0
+
+newmtl SkinGrayLight
+Ka 0.088 0.091 0.096
+Kd 0.440 0.455 0.478
+Ks 0.360 0.380 0.420
+Ke 0.000 0.000 0.000
+Ns 44.0
+d 1.0
+
+newmtl SkinRadome
+Ka 0.047 0.050 0.054
+Kd 0.235 0.249 0.271
+Ks 0.500 0.520 0.560
+Ke 0.000 0.000 0.000
+Ns 64.0
+d 1.0
+
+newmtl SkinFrame
+Ka 0.026 0.028 0.031
+Kd 0.130 0.139 0.155
+Ks 0.420 0.440 0.480
+Ke 0.000 0.000 0.000
+Ns 58.0
+d 1.0
+
+newmtl SkinPanelLine
+Ka 0.018 0.020 0.023
+Kd 0.092 0.100 0.114
+Ks 0.200 0.210 0.240
+Ke 0.000 0.000 0.000
+Ns 24.0
+d 1.0
+
+newmtl SkinNozzle
+Ka 0.030 0.029 0.028
+Kd 0.150 0.145 0.140
+Ks 0.620 0.600 0.560
+Ke 0.000 0.000 0.000
+Ns 100.0
+d 1.0
+
+newmtl SkinNozzleDark
+Ka 0.014 0.014 0.013
+Kd 0.070 0.068 0.065
+Ks 0.520 0.500 0.470
+Ke 0.000 0.000 0.000
+Ns 84.0
+d 1.0
+
+newmtl SkinPetalHot
+Ka 0.038 0.031 0.024
+Kd 0.190 0.155 0.120
+Ks 0.640 0.600 0.540
+Ke 0.000 0.000 0.000
+Ns 100.0
+d 1.0
+
+newmtl SkinMissileWhite
+Ka 0.156 0.158 0.160
+Kd 0.780 0.790 0.800
+Ks 0.520 0.540 0.580
+Ke 0.000 0.000 0.000
+Ns 88.0
+d 1.0
+
+newmtl SkinMissileGray
+Ka 0.084 0.088 0.094
+Kd 0.420 0.440 0.470
+Ks 0.460 0.480 0.520
+Ke 0.000 0.000 0.000
+Ns 64.0
+d 1.0
+
+newmtl SkinMarkLight
+Ka 0.100 0.104 0.110
+Kd 0.500 0.520 0.550
+Ks 0.300 0.310 0.340
+Ke 0.000 0.000 0.000
+Ns 32.0
+d 1.0
+
+newmtl SkinMarkDark
+Ka 0.036 0.038 0.042
+Kd 0.180 0.192 0.212
+Ks 0.300 0.310 0.340
+Ke 0.000 0.000 0.000
+Ns 32.0
+d 1.0
+
+newmtl DarkMetal
+Ka 0.028 0.030 0.034
+Kd 0.140 0.150 0.170
+Ks 0.860 0.880 0.930
+Ke 0.000 0.000 0.000
+Ns 132.0
+d 1.0
+
+newmtl GasketRubber
+Ka 0.006 0.007 0.008
+Kd 0.032 0.035 0.040
+Ks 0.200 0.200 0.220
+Ke 0.000 0.000 0.000
+Ns 16.0
+d 1.0
+
+newmtl CanopyGlass
+Ka 0.051 0.032 0.012
+Kd 0.255 0.160 0.058
+Ks 1.000 0.900 0.700
+Ke 0.045 0.025 0.007
+Ns 240.0
+d 1.0
+
+newmtl ExhaustGlow
+Ka 0.032 0.021 0.014
+Kd 0.160 0.105 0.070
+Ks 0.420 0.320 0.220
+Ke 0.190 0.082 0.024
+Ns 44.0
+d 1.0

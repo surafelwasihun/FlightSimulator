@@ -21,6 +21,8 @@ struct GraphicsSettings {
     int weatherEffectsLevel = 2;   // 0=Low, 1=Medium, 2=High, 3=Ultra
     int vegetationDensityLevel = 2;// 0=Low(0.4x), 1=Med(0.7x), 2=High(1.0x), 3=Ultra(1.35x)
     int resolutionIndex = 0;       // 0=1280x720, 1=1600x900, 2=1920x1080
+    int glassEffectsLevel = 2;     // Windshield rain/wipers/fog/ice: 0=Off, 1=Reduced, 2=Full
+    int aeroEffectsLevel = 2;      // Vortices/contrails/condensation/airflow: 0=Off, 1=Reduced, 2=Full
     bool crashMode = true;         // Gameplay collision/damage/crash simulation (default ON)
 
     // Persistent audio mixer settings (independent of graphics preset classification)
@@ -42,7 +44,14 @@ struct GraphicsSettings {
     bool  extLightParking = false;
     bool  extLightNav     = true;
     bool  extLightStrobe  = true;
-    bool  extLightBeacon  = true;
+        bool  extLightBeacon = true;
+
+    // Last airframe chosen in the pre-flight selection menu
+    std::string lastAircraftId = "bizjet";
+    int startPositionMode = 0; // 0=parked, 1=runway, 2=airborne
+    float airborneStartAltitudeM = 3000.0f;
+    float airborneStartSpeedKts = 180.0f;
+
 
     static GraphicsSettings fromPreset(QualityPreset preset, int keepResolutionIdx = 0);
     void applyPreset(QualityPreset newPreset);
@@ -66,6 +75,8 @@ struct GraphicsSettings {
     float getWeatherParticleScale() const;
     int getCloudOctaves() const;
     bool isBloomEnabled() const { return weatherEffectsLevel >= 1; }
+    bool isGlassEffectsEnabled() const { return glassEffectsLevel > 0; }
+    bool isAeroEffectsEnabled() const { return aeroEffectsLevel > 0; }
 
     static const char* getPresetName(QualityPreset p);
     static const char* getTierLabel(int level);

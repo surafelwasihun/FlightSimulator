@@ -111,6 +111,21 @@ struct HudTelemetry {
     bool parkingBrake = false;
     float brakePressure01 = 0.0f;
     bool groundStopped = false;
+    bool f16CannonActive = false;
+    int f16CannonAmmo = 500;
+    int f16FlareAmmo = 24;
+    int f16ChaffAmmo = 48;
+    int f16FlareCapacity = 24;
+    int f16ChaffCapacity = 48;
+    int f16MissileAmmo = 6;
+    int f16MissileCapacity = 6;
+    std::string f16MissileStatus = "NO TARGET";
+    bool f16ThreatTraining = false;
+    bool f16ThreatActive = false;
+    bool f16ThreatRadarGuided = false;
+    bool pauseMenuOpen = false;
+    int pauseMenuSelection = 0; // 0=resume, 1=restart flight, 2=exit
+    int crashMenuHover = 0; // 0=none, 1=restart, 2=main menu, 3=exit
 };
 
 struct HudSettingsAction {
@@ -131,7 +146,8 @@ struct HudSettingsAction {
 enum class HudCrashAction {
     None = 0,
     Restart = 1,
-    Exit = 2
+    MainMenu = 2,
+    Exit = 3
 };
 
 // Renders the 2D aviation Head-Up Display (HUD), weather selector bar, and interactive graphics settings menu

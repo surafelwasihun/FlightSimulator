@@ -541,6 +541,97 @@ DamageEventOutput DamageSystem::processFrame(const CollisionResult& col,
     return out;
 }
 
+DamageEventOutput DamageSystem::applyBirdStrike(const BirdStrikeEvent& strike,
+                                               Aircraft& aircraft,
+                                               bool crashModeEnabled) {
+    DamageEventOutput out;
+    if (strike.zone == BirdStrikeZone::None) {
+        return out;
+    }
+
+    out.impactPos = strike.worldPos;
+    out.impactNormal = strike.normal;
+
+    if (!crashModeEnabled) {
+        // Crash Mode OFF: no damage, no warning banner, no impact feedback.
+        return out;
+    }
+
+    out.hitTriggered = true;
+    if (m_crashed) {
+        return out;
+    }
+
+    const float energyKj = strike.energyJ / 1000.0f;
+    const bool engineZone = (strike.zone == BirdStrikeZone::EngineLeft ||
+                             strike.zone == BirdStrikeZone::EngineRight);
+    const int engineIdx = (strike.zone == BirdStrikeZone::EngineLeft) ? 0 : 1;
+
+    float damage = 0.0f;
+    switch (strike.zone) {
+    case BirdStrikeZone::EngineLeft:
+    case BirdStrikeZone::EngineRight:
+        damage = std::clamp(6.0f + energyKj * 1.6f, 5.0f, 34.0f);
+        break;
+    case BirdStrikeZone::Windshield:
+        damage = std::clamp(2.0f + energyKj * 0.85f, 2.0f, 18.0f);
+        break;
+    case BirdStrikeZone::Nose:
+        damage = std::clamp(1.5f + energyKj * 0.45f, 1.5f, 12.0f);
+        break;
+    default:
+        damage = std::clamp(1.0f + energyKj * 0.25f, 1.0f, 8.0f);
+        break;
+    }
+
+    bool engineFailed = false;
+    if (engineZone) {
+        // Large birds at high closing speed can take a turbofan out completely.
+        engineFailed = (strike.energyJ >= 9000.0f) || (damage >= 30.0f);
+        if (engineFailed) {
+            aircraft.failEngine(engineIdx);
+        } else {
+            const float healthLoss = std::clamp(damage * 0.035f, 0.10f, 0.55f);
+            aircraft.setEngineHealth(engineIdx, std::max(0.06f, aircraft.getEngine(engineIdx).health01 - healthLoss));
+        }
+    }
+
+    m_health = std::max(0.0f, m_health - damage);
+    m_cooldownTimer = 0.60f;
+    updateDerivedStates();
+
+    out.damageApplied = damage;
+    out.shakeIntensity = std::clamp(0.35f + damage * 0.018f, 0.35f, 1.35f);
+    out.shakeDuration = engineZone ? 0.55f : 0.38f;
+
+    if (m_health <= 0.0f) {
+        m_crashed = true;
+        m_landingOutcome = LandingOutcome::Crashed;
+        m_crashImpactSpeedKts = aircraft.getSpeed() * 1.94384f;
+        m_crashReason = "BIRD STRIKE - STRUCTURAL LOSS";
+        out.newCrashConfirmed = true;
+        out.shakeIntensity = 1.5f;
+        out.shakeDuration = 1.0f;
+        return out;
+    }
+
+    if (engineZone) {
+        if (engineFailed) {
+            setStatusBanner(std::string("BIRD STRIKE - ") + BirdSystem::getZoneName(strike.zone) + " FAILURE", 4.2f);
+        } else {
+            setStatusBanner(std::string("BIRD STRIKE - ") + BirdSystem::getZoneName(strike.zone) + " DAMAGE", 3.6f);
+        }
+    } else if (strike.zone == BirdStrikeZone::Windshield) {
+        setStatusBanner("BIRD STRIKE - WINDSHIELD IMPACT", 3.4f);
+    } else if (strike.zone == BirdStrikeZone::Nose) {
+        setStatusBanner("BIRD STRIKE - NOSE IMPACT", 3.0f);
+    } else {
+        setStatusBanner("BIRD STRIKE - AIRFRAME IMPACT", 2.8f);
+    }
+
+    return out;
+}
+
 const char* DamageSystem::getSeverityLabel(DamageSeverity sev) {
     switch (sev) {
     case DamageSeverity::None:     return "INTACT";

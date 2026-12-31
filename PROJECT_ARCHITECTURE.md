@@ -90,7 +90,7 @@ or from the VS Code debugger. `CMakeLists.txt` additionally copies `shaders/`, `
 
 ```
 FlightSimulator/
-├─ CMakeLists.txt              # 22-source target, C++17, vcpkg, CopyAssets
+├─ CMakeLists.txt              # 23-source target, C++17, vcpkg, CopyAssets
 ├─ CMakePresets.json           # windows-vcpkg-release / -debug (Ninja)
 ├─ vcpkg.json                  # glfw3, glad[gl-api-33], glm, stb
 ├─ README.md                   # user-facing features/controls (contains stale claims)
@@ -98,7 +98,7 @@ FlightSimulator/
 ├─ flight_settings.cfg         # persisted graphics/audio/GPS/light preferences
 ├─ Aircraft ... etc.
 ├─ include/                    # 24 public headers
-│  ├─ Aircraft.h  Autopilot.h  Camera.h  City.h  Cockpit.h
+│  ├─ Aircraft.h  Autopilot.h  BirdSystem.h  Camera.h  City.h  Cockpit.h
 │  ├─ Collision.h  CrashEffects.h  DamageSystem.h  FlightAudit.h
 │  ├─ GpwsTypes.h  GraphicsSettings.h  HUD.h  IlsSystem.h
 │  ├─ Lighting.h  MacroRegionPlan.h  NavigationSystem.h  PostProcess.h
@@ -114,10 +114,10 @@ FlightSimulator/
 │  ├─ Shader.cpp  PostProcess.cpp  ShadowMap.cpp  Lighting.cpp  Skybox.cpp
 │  ├─ Weather.cpp  Camera.cpp  Collision.cpp  DamageSystem.cpp  CrashEffects.cpp
 │  ├─ SoundSystem.cpp          # WinMM waveOut + software DSP mixer
-│  ├─ Autopilot.cpp  NavigationSystem.cpp  IlsSystem.cpp
+│  ├─ Autopilot.cpp  NavigationSystem.cpp  IlsSystem.cpp  BirdSystem.cpp
 │  ├─ GraphicsSettings.cpp     # presets, config load/save
 │  └─ FlightAudit.cpp          # A–G integration audit + hardware benchmark
-├─ shaders/                    # 26 GLSL stages (see §7.6)
+├─ shaders/                    # 28 GLSL stages (see §7.6)
 ├─ models/                     # aircraft.obj + materials/textures
 ├─ textures/                   # terrain (grass/rock/sand/snow), skybox cubemap, etc.
 ├─ fonts/                      # HUD font (stb_truetype atlas)
@@ -241,6 +241,11 @@ input → autopilot/nav/ils → aircraft.update → collision.resolve → damage
 | `Autopilot` | `Autopilot.h/.cpp` | Lateral + vertical modes, target bugs, autothrottle, override/safety disconnects | `toggleMaster`, `toggleHeadingHold`, `toggleAltitudeHold`, `toggleVerticalSpeedHold`, `toggleSpeedHold`, `toggleNavMode`, `toggleApproachMode`, `update` |
 | `NavigationSystem` | `NavigationSystem.h/.cpp` | 5-waypoint route + regional hubs, NM/kts/ETE/XTK, auto-sequencing, moving-map raster, NAV guidance | `initializeDefaultRoute`, `update`, `nextWaypoint`, `addCustomWaypointAhead`, `rasterizeMovingMapRGBA`, `buildNavGuidance` |
 | `IlsSystem` | `IlsSystem.h/.cpp` | 5 presets (AUTO + 4 HAAB runway ends), LOC/GS deviation, capture/flare, guidance | `update`, `cyclePreset`, `buildIlsGuidance` |
+| `GlassEffects` | `GlassEffects.h/.cpp` | Cockpit windshield rain, wipers, glare, fog and ice; procedural pane shader | `initialize`, `update`, `render`, `cycleWiperMode`, `setDefogActive`, `setDeiceActive` |
+| `AeroEffects` | `AeroEffects.h/.cpp` | Wingtip vortices, contrails, wing condensation and airflow streaks in one instanced pool | `initialize`, `update`, `render`, `computeIntensities`, `estimateAngleOfAttackDeg` |
+| `AircraftCatalog` | `AircraftSpec.h`, `AircraftCatalog.cpp` | Data-driven airframe specs (performance, fuel, engines, systems, cockpit eye, gear/probe dimensions) and on-disk model availability | `entries`, `refreshModelAvailability`, `find`, `defaultEntry`, `indexOf` |
+| `AircraftSelect` | `AircraftSelect.h/.cpp` | Modal pre-flight hangar: aircraft list, live 3D preview with orbit/zoom, specifications, START FLIGHT | `initialize`, `run`, `renderFrame`, `adjustPreviewZoom` |
+| `BirdSystem` | `BirdSystem.h/.cpp` | 5 species, biome-driven flocks, boid spacing, terrain/building/aircraft avoidance, instanced flapping renderer, airframe-box bird strikes | `initialize`, `update`, `render`, `injectBirdAtZone`, `detectStrikes`, `warmStart` |
 | `Weather` | `Weather.h/.cpp` | 6 presets, smooth transitions, auto cycle, wind/turbulence, lightning, rain/snow particles | `setWeather`, `cycleNextWeather`, `update`, `renderParticles`, `getWindVector` |
 | `Lighting` | `Lighting.h/.cpp` | 24 h clock, sun/moon orbital direction, palettes, stars, weather attenuation, valley mist | `update`, `applyToShader`, `renderValleyMist`, `cycleTimePreset`, `advanceTimeHours` |
 | `Skybox` | `Skybox.h/.cpp` | Cubemap sky, Rayleigh/Mie-style scattering, stars, sun/moon, 60×puff clouds | `initialize`, `render`, `renderClouds` |
@@ -250,7 +255,7 @@ input → autopilot/nav/ils → aircraft.update → collision.resolve → damage
 | `CrashEffects` | `CrashEffects.h/.cpp` | HDR fire/smoke/debris particles at wreck | `render` |
 | `GraphicsSettings` | `GraphicsSettings.h/.cpp` | Presets, derived parameters, config persistence | `applyPreset`, `fromPreset`, `loadFromFile`, `saveToFile`, `get*` |
 | `Shader` | `Shader.h/.cpp` | Compile/link GLSL, uniform setters | `loadFromFiles`, `use`, `set*` |
-| `FlightAudit` | `FlightAudit.h/.cpp` | A–G integration audit and hardware benchmark | `runFullIntegrationAudit`, `runHardwareBenchmark` |
+| `FlightAudit` | `FlightAudit.h/.cpp` | A–G integration audit (default twinjet), A320neo-specific verification and hardware benchmark | `runFullIntegrationAudit`, `runA320Verification`, `runHardwareBenchmark` |
 | `main` | `src/main.cpp` | Orchestration, CLI, input, tests, frame loop | — |
 
 ---
@@ -576,8 +581,11 @@ When `controlsLocked`, the aircraft zeroes rates/power, fails both engines, dece
 - MFD page count is **4**: `cycleMfdPage()` uses `% 4`; pages are
   0 `ENG/FUEL`, 1 `GPS MAP`, 2 `AP/ILS`, 3 `EXTERIOR LIGHTS`
   (`drawExteriorLightsMFD`). The README and some comments say 3 pages / `0..2` — stale.
-- Moving map: rasterized RGBA (≤128²) from `NavigationSystem::rasterizeMovingMapRGBA`, only
-  regenerated in cockpit view on page 1.
+- Moving map: rasterized RGBA (clamped to ≤256²; the MFD page uses 160×160) from
+  `NavigationSystem::rasterizeMovingMapRGBA` (elevation tint ramp, north-west hillshade,
+  contour lines, water, Entoto forest, Addis urban footprint, Addis road grid, HAAB runways,
+  same 6000/3000/1500 m range), only regenerated in cockpit view on page 1. The MFD page
+  also draws a distance scale bar in the bottom-left of the map viewport.
 - Master annunciators: `STALL`, `OVERSPD`, `LOW FUEL/LOW PWR`, `ENG FAIL/ENG DMG`, `GEAR UP`,
   `FLAP VFE`, `HI SINK`, `LOW ALT` (8 tiles).
 - Backlight presets: `0=AUTO`, `1=25%`, `2=55%`, `3=85%`, `4=100%` via `K` or the dimmer knob.
@@ -671,7 +679,64 @@ Seven spoken warnings, priority order:
 - Crash is single-shot; a "CRASHED" overlay offers Restart (`Enter`/`Space` or click) and Exit.
 - Crash mode OFF bypasses damage/lockdown but keeps flight.
 
-### 11.7 Exterior lights
+### 11.7 Bird wildlife & bird strikes (`BirdSystem`)
+- **Species:** pigeon (0.68 m span, 0.35 kg), crow (1.02 m, 0.55 kg), hawk (1.52 m, 0.9 kg),
+  goose (1.62 m, 3.6 kg), swallow (0.34 m, 0.03 kg).
+- **Population:** up to 24 flocks / 340 birds (`--bird-density` 0–3). Flocks spawn 520–2300 m
+  around the aircraft and are classified by `City::queryTelemetryAt` plus terrain/water sampling:
+  water → geese, HAAB 6.5 km ring → pigeons, >230 m terrain → hawks, forest zones → crows,
+  urban → pigeons/crows, rural → swallows/crows/hawks. Deterministic xorshift RNG (`--bird-seed`).
+- **AI:** wandering flock heading and altitude, per-bird offsets, flock spacing push, terrain and
+  building clearance, and evasion when the aircraft is within 340 m (bold flocks keep their line so
+  some birds cross the flight path).
+- **Strikes:** a point test against the local airframe box (|x| ≤ 3 m, y −1.6..2.7 m,
+  z −7..7 m) resolves left/right engine, windshield, nose or airframe, with one strike per bird and
+  a 0.5 s cooldown. Impact energy = ½·m·v_rel². `DamageSystem::applyBirdStrike` applies
+  1–34% health loss, degrades or fails the struck turbofan, sets the BIRD STRIKE / ENGINE DAMAGE /
+  ENGINE FAILURE warning banner, and leaves Crash Mode OFF without damage.
+- **Rendering:** one instanced draw per LOD (near 48-vertex body+wings, far 6-vertex silhouette),
+  wing flapping and banking in `shaders/bird.vert`, two-sided lighting and distance fog.
+
+### 11.8 Rear-looking cameras
+- `Insert` (held) blends the cockpit head 180° about yaw and raises it just above the canopy so the
+  tail and scenery behind stay in view; release blends back in ~0.4 s.
+- `Delete` toggles `CameraMode::ExternalRear`: the camera sits 11 m ahead of the nose, 3.6 m above,
+  and looks aft at the aircraft with the scenery it has just passed behind it. `C` returns to chase.
+
+### 11.9 Cockpit glass and aerodynamic visuals
+- `GlassEffects` draws four panes (two front, two side) at the cockpit aperture from
+  `Cockpit::buildInteriorGeometry` (A-pillars at x = ±0.52..±0.36, y = 0.84..1.24, z = −3.32..−2.84).
+  One fragment shader generates beaded droplets, wiper clear bands + blade, Fresnel/sun glare,
+  fog and frost. Wipers run only with precipitation; `F12` cycles OFF/SLOW/FAST, `Shift+F12`
+  toggles defog and `Ctrl+F12` toggles de-ice.
+- `AeroEffects` uses one fixed pool of 1200 particles (one instanced draw). Wingtip emitters sit at
+  the model wingtips (±6.7 m, z = 2.15 m), contrails at the engine exhausts (±1.35 m, z = 5.05 m).
+  Intensities come from load factor, angle-of-attack proxy, humidity, altitude, temperature and
+  engine state. Particle positions are stored in world space and converted to camera-relative
+  floats at draw time (X/Z relative, absolute Y). Settings persist as `glassEffectsLevel` and
+  `aeroEffectsLevel` (0/1/2).
+
+### 11.10 Aircraft selection and per-airframe flight model
+- `AircraftSpec` holds every value that makes an airframe different: top/cruise/stall speed, ceiling,
+  thrust and coast acceleration, pitch/roll/yaw rates, vertical speed, mass, fuel capacity and burn
+  scale, engine count/type and sound pitch, system flags, cockpit eye point, gear contact points and
+  the 7-point collision probe extents.
+- `Aircraft::applySpec` copies the spec into the live flight model and resets airframe-specific state
+  (fuel, engines, flaps, gear, control rates, brake). The update loop reads the spec every frame, so
+  speed, acceleration, turn rate, climb rate, fuel burn, stall behaviour and collision dimensions
+  really change with the selected aircraft.
+- `AircraftCatalog` lists the default business jet plus Boeing 737-800, Airbus A320neo, Cessna 172
+  Skyhawk and F-16C. A model is reported available only when its OBJ file exists; the menu shows
+  `MODEL MISSING` and blocks START FLIGHT otherwise. Drop `models/b737.obj`, `models/a320.obj`,
+  `models/cessna172.obj` or `models/f16.obj` in place to enable that airframe.
+- `AircraftSelect` runs before the flight loop (skipped for `--verify-frames`, `--benchmark`,
+  `--audit-flight`, `--verify-a320`, `--verify-c172` and an explicit `--aircraft`). It renders the real model in a scissored 3D viewport,
+  supports mouse-drag orbit, wheel zoom, arrow-key browsing and click/ENTER start, and saves the
+  chosen id as `lastAircraft` in `flight_settings.cfg`.
+- Airframes without a modelled cockpit (`cockpitInterior = false`) stay in external camera views;
+  their cockpit eye point is still stored for future cockpit meshes.
+
+### 11.11 Exterior lights
 Six independent systems: landing, taxi (requires gear >70% down), parking, navigation,
 strobe, anti-collision beacon. Each has a keyboard binding and is persisted in
 `flight_settings.cfg`. Landing/taxi/stand spotlights are evaluated in the terrain/city/aircraft
@@ -689,7 +754,25 @@ shaders.
   audio is silent but the simulation continues. The return value is ignored in `main`.
 
 ### 12.2 Synthesis (software DSP, `SoundSystem::renderMixBlock`)
-- Two independent turbine oscillators with core/fan/compressor/starter phases.
+- Two independent turbine oscillators with core/fan/compressor/starter phases. The engine tone
+  follows the airframe's `EngineSoundProfile` (`AircraftSpec.h`, copied into
+  `SoundFrameState::soundProfile` by `main.cpp`):
+  - `BizjetTurbofan` (default) — small high-speed turbofans: high core/fan/compressor pitch
+    multipliers, prominent whine, light jet blast, quiet idle.
+  - `Airliner737` — large high-bypass fans: lower core/fan pitch, heavy low-passed roar,
+    low-shaft-rate amplitude-modulated (buzzsaw) fan growl.
+  - `AirlinerA320` — large high-bypass fans: brighter compressor whine, mild buzzsaw, moderate roar.
+  - `PistonProp` (Cessna 172) — single piston-prop oscillator replacing the turbine voices: firing
+    frequency = RPM / 60 x 2 (about 21..80 Hz at 650..2400 RPM) with a 9 Hz idle RPM lope below
+    ~25% spool, 4-harmonic two-blade propeller thrum, prop-wash chopped exhaust noise, starter
+    crank chug and a shutdown wind-down; wind and cabin noise use a 70 m/s speed scale instead of
+    the 195 m/s jet scale.
+  - `FighterJet` (F-16) — single centred afterburning turbofan: strong compressor whine, deep roar,
+    and an afterburner layer (low throb + rumble + crackle) above ~76% throttle once spooled,
+    plus a one-shot afterburner light-off kick (`OneShotKind::AfterburnerKick`).
+- Piston and fighter cockpits receive part of the engine sound directly in the internal cockpit
+  mix (`cockpitInternal`), because the engine sits right next to the pilot; airliner cabins keep
+  the canopy-muffled mix only.
 - Speed-dependent aerodynamic wind with one-pole/biquad smoothing; cockpit view engages a
   canopy low-pass and stereo decorrelation.
 - Rain (high-pass + low-pass), thunder, forest wind, river/water, city traffic, nearest airport
@@ -697,7 +780,8 @@ shaders.
 - Gear/flap hydraulic servo tones and lock clunks; brake/rollout rumble.
 - Discrete one-shots: crash explosion, impact scrape, touchdown thud, gear lock, flap click,
   AP disconnect chime, engine start ignition, engine cutoff/failure bang, thunder, stall,
-  GPWS, gear horn, overspeed, low fuel, engine fail, collision warning.
+  GPWS, gear horn, overspeed, low fuel, engine fail, collision warning, F-16 cannon/flare/chaff/
+  missile effects and the afterburner light-off kick.
 - Anti-spam cooldowns per warning category.
 
 ### 12.3 GPWS voice assets
@@ -758,7 +842,9 @@ Master, engines, environment, weather, warnings, cockpit; persisted. `F6` mutes.
 ### 13.4 Camera / cockpit / view
 | Key | Action |
 |---|---|
-| `C` | Toggle chase ↔ cockpit |
+| `C` | Toggle chase ↔ cockpit (returns from rear view) |
+| `Insert` (hold) | Look back from the cockpit (180°, smooth return) |
+| `Delete` | Toggle the external rear-looking camera |
 | `V` | Reset cockpit head pose (cockpit only) |
 | `H` | Toggle 2D HUD over 3D cockpit (cockpit only) |
 | `K` | Cycle instrument backlight preset |
@@ -840,7 +926,20 @@ The app finds assets via `AssetPath` even if launched from the project root or `
 |---|---|---|
 | `--verify-frames` | N | Render N frames then exit; suppresses audio hardware; uses fixed 16 ms sim step |
 | `--screenshot` | path | Capture PNG after the final verify frame |
-| `--camera` | `cockpit` | Start in cockpit view |
+| `--camera` | `cockpit` / `rear` | Start in cockpit or external rear view |
+| `--look-back` | — | Start in cockpit with look-back held |
+| `--bird-density` | 0..3 | Bird population level (default 2; 0 = no wildlife) |
+| `--no-vsync` | — | Uncapped frame pacing for performance measurements |
+| `--glass-effects` | `on` / `off` | Enable or disable the cockpit glass effects |
+| `--aero-effects` | `on` / `off` | Enable or disable the aerodynamic vapour effects |
+| `--wiper` | `off` / `slow` / `fast` | Initial windshield wiper mode |
+| `--defog` / `--deice` | — | Start with windshield defog / de-ice active |
+| `--aircraft` | id (`bizjet`, `b737`, `a320`, `c172`, `f16`) | Start with that airframe and skip the selection menu |
+| `--aircraft-menu` | — | Force the selection menu even when `--aircraft` is given |
+| `--menu-shot` | path | Render one selection-menu frame to PNG and exit (visual test) |
+| `--bird-seed` | n | Deterministic wildlife seed |
+| `--bird-strike` | engine / engine2 / windshield / nose / airframe | Spawn one reproducible strike on the next frame |
+| `--bird-demo` | — | Spawn two close demonstration flocks |
 | `--far-test` | — | Spawn at `(45000, −32000)` |
 | `--time` | hours | Set time of day |
 | `--weather` | sunny/cloudy/rainy/foggy/stormy/snowy | Set weather |
@@ -872,7 +971,10 @@ The app finds assets via `AssetPath` even if launched from the project root or `
 | `--ils-preset` | 0..4 | ILS preset |
 | `--cold-start` | — | HAAB cold-and-dark spawn |
 | `--grounded` | — | Grounded spawn |
-| `--audit-flight` | — | Run A–G integration audit |
+| `--audit-flight` | — | Run A–G integration audit (default twinjet, not the A320neo) |
+| `--verify-a320` | — | Run the 18-check Airbus A320neo aircraft-specific verification (real A320neo spec/model) |
+| `--verify-c172` | — | Run the 21-check Cessna 172 aircraft-specific verification (piston systems, analog cockpit, cameras, piston-prop audio) |
+| `--verify-aircraft` | `<id>` | Run the 9-check cross-aircraft regression (takeoff, climb, cruise, AP cycle, approach, touchdown, touchdown speed, gear integrity, rollout) for `bizjet`, `b737`, `a320`, `c172` or `f16` |
 | `--benchmark` / `--bench-frames` | N | Hardware benchmark |
 | `--landing-lights` … `--beacon-light` | on/off | Exterior light overrides |
 | `--parking-brake` | on/off | Parking brake |
@@ -889,10 +991,14 @@ to the exe unless the exe runs from the source tree. See §16.
 
 ## 15. Testing and Benchmarking
 
-### 15.1 Built-in startup verification (runs on every launch)
-Before the first frame, these must all return true or the app exits 1. Twelve are called in
-the early gate (`main.cpp:2694-2699`); `verifyWeatherAndDayNight` is called later during
-initialization after `Weather` is constructed (`main.cpp:2891`).
+### 15.1 Built-in startup verification (automatic runs and `--self-test`)
+Before the first frame, these must all return true or the app exits 1. They always run when any
+automated flag is used (`--verify-frames`, `--audit-flight`, `--verify-a320`, `--verify-c172`,
+`--verify-aircraft`, `--benchmark`, `--menu-selftest`) or when `--self-test` is passed. A plain
+interactive launch skips them (it prints `[INFO] Quick start: ...`) so the aircraft menu opens in
+seconds instead of waiting roughly 50 s for the heavy city/terrain test passes.
+Twelve are called in the early gate; `verifyWeatherAndDayNight` is called later during
+initialization after `Weather` is constructed.
 
 | Suite | What it exercises |
 |---|---|

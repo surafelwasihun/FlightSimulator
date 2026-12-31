@@ -30,6 +30,7 @@ struct CockpitFontGlyph {
 struct CockpitTelemetry {
     float speedMps = 0.0f;
     float maxSpeedMps = 240.0f;
+    float stallSpeedKts = 52.0f;
     float altitudeM = 0.0f;
     float aglAltitudeM = 0.0f;
     float headingDeg = 0.0f;
@@ -47,6 +48,8 @@ struct CockpitTelemetry {
     std::array<EngineLifecycleState, 2> engineStates{ EngineLifecycleState::Running, EngineLifecycleState::Running };
     std::array<float, 2> engineSpool{ 0.42f, 0.42f };
     std::array<float, 2> engineEgtC{ 520.0f, 520.0f };
+    float engineRpm = 0.0f;       // piston propeller RPM (0 for jet aircraft)
+    bool pistonProp = false;      // true for single piston-prop airframes (C172)
     float fuelKg = 2400.0f;
     float maxFuelKg = 2400.0f;
     float fuelPercent = 100.0f;
@@ -89,11 +92,25 @@ struct CockpitTelemetry {
     float panelBacklight = 0.75f; // 0..1 effective instrument illumination
     bool backlightAuto = true;
 
+    // Flight-deck style selected from the active airframe spec
+    CockpitStyle cockpitStyle = CockpitStyle::BusinessJet;
+    int engineCount = 2;
+
     // Exterior lighting & ground braking telemetry
     AircraftExteriorLights extLights{};
     bool parkingBrake = false;
     float brakePressure01 = 0.0f;
     bool groundStopped = false;
+
+    // 737 spoiler / speed brake state
+    float spoilerDeg = 0.0f;
+    bool speedBrakeArmed = false;
+
+    // Windshield wipers: 0..1 sweep progress per front pane (0 = parked) and
+    // switch mode (0 = OFF, 1 = SLOW, 2 = FAST).
+    float wiperAngleL = 0.0f;
+    float wiperAngleR = 0.0f;
+    int wiperMode = 0;
 };
 
 struct CockpitWarningState {
@@ -142,7 +159,19 @@ enum class CockpitControlId : uint8_t {
     McpAlt = 22,
     McpVs = 23,
     McpNav = 24,
-    McpApr = 25
+    McpApr = 25,
+    SpeedBrakeLever = 26,
+    WiperSwitch = 27,
+    // Airbus FCU readout interactions (4 value windows x decrease/increase + A/THR cell)
+    FcuSpdDown = 28,
+    FcuSpdUp = 29,
+    FcuHdgDown = 30,
+    FcuHdgUp = 31,
+    FcuAltDown = 32,
+    FcuAltUp = 33,
+    FcuVsDown = 34,
+    FcuVsUp = 35,
+    FcuAthr = 36
 };
 
 struct CockpitRayHit {
@@ -163,6 +192,13 @@ public:
 
     bool initialize(const std::string& fontPath = "fonts/HudFont.ttf");
     void releaseGL();
+
+    // Selects the flight-deck style and aligns the interior frame with the airframe's
+    // cockpit eye point. Can be called before or after initialize(); an initialized
+    // cockpit rebuilds its interior and avionics quads in place on the next GL call.
+    void setStyle(CockpitStyle style, const glm::vec3& eyeLocal);
+    CockpitStyle getStyle() const { return m_style; }
+    bool isInitialized() const { return m_initialized; }
 
     // Computes synchronized instrument/warning states from live physics telemetry
     static CockpitWarningState evaluateWarnings(const CockpitTelemetry& tel);
@@ -231,6 +267,7 @@ private:
         glm::vec3 emissive{ 0.0f };
         float shininess = 32.0f;
         int matKind = 8;
+        bool cabinOnly = false; // passenger-cabin geometry, drawn only when the camera is inside the cabin
     };
 
     std::vector<CockpitPartMesh> m_staticParts;
@@ -242,9 +279,22 @@ private:
     CockpitPartMesh m_gearKnobMesh;
     CockpitPartMesh m_dimmerKnobMesh;
     CockpitPartMesh m_parkingBrakeMesh;
+    CockpitPartMesh m_speedBrakeMesh;
     CockpitPartMesh m_engineSwitchMesh;
     CockpitPartMesh m_mcpButtonMesh;
     CockpitPartMesh m_switchEmissiveMesh;
+    CockpitPartMesh m_sidestickMesh; // Airbus sidestick / fighter centre stick
+    CockpitPartMesh m_wiperArmMesh;    // 737 windshield wiper arm + pivot hub
+    CockpitPartMesh m_wiperBladeMesh;  // 737 windshield wiper rubber blade
+    CockpitPartMesh m_wiperSwitchMesh; // 737 overhead wiper switch lever
+
+    CockpitStyle m_style = CockpitStyle::BusinessJet;
+    glm::vec3 m_origin{ 0.0f }; // cockpit-local frame offset (0, eyeY - baseEyeY, eyeZ - baseEyeZ)
+    bool m_initialized = false;
+    GLuint m_hudVao = 0;
+    GLuint m_hudVbo = 0;
+    GLuint m_hudEbo = 0;
+    uint32_t m_hudIndexCount = 0;
 
     // Stage 2+: dynamic avionics FBO, display shader & baked instrument font atlas
     static constexpr int kDisplayWidth = 1024;
@@ -287,15 +337,24 @@ private:
 
     bool initializeAvionicsFBO(const std::string& fontPath);
     void buildInteriorGeometry();
+    void buildBusinessJetInterior();
+    void buildBoeing737Interior();
+    void buildAirbusA320Interior();
+    void buildAirlineInterior(bool boeing);
+    void buildFighterInterior();
+    void buildCessna172Interior();
     void buildInteractiveControlMeshes();
     void buildDisplayScreenQuads();
+    void buildHudQuad();
+    void rebuildInterior();
     void addStaticPart(const std::vector<AircraftVertex>& verts,
                        const std::vector<uint32_t>& inds,
                        const glm::vec3& diffuse,
                        const glm::vec3& specular,
                        float shininess,
                        const glm::vec3& emissive = glm::vec3(0.0f),
-                       int matKind = 8);
+                       int matKind = 8,
+                       bool cabinOnly = false);
 
     // 2D vector drawing helpers into 1024x512 dynamic avionics texture
     void add2DRect(float x, float y, float w, float h, const glm::vec4& col);
@@ -323,4 +382,15 @@ private:
     void drawAutopilotAndIlsMFD(float x, float y, float w, float h, const CockpitTelemetry& tel);
     void drawExteriorLightsMFD(float x, float y, float w, float h, const CockpitTelemetry& tel);
     void drawMasterAnnunciators(float x, float y, float w, float h, const CockpitTelemetry& tel, const CockpitWarningState& warn, float timeSec);
+
+    // Glass-cockpit suites for Boeing, Airbus and fighter flight decks (1024x512 atlas)
+    void drawGlassPFD(float x, float y, float w, float h, const CockpitTelemetry& tel, const CockpitWarningState& warn, bool airbus);
+    void drawGlassND(float x, float y, float w, float h, const CockpitTelemetry& tel, bool airbus);
+    void drawGlassEICAS(float x, float y, float w, float h, const CockpitTelemetry& tel, const CockpitWarningState& warn, bool airbus, bool lowerPage);
+    void drawBoeingStandby(float x, float y, float w, float h, const CockpitTelemetry& tel, const CockpitWarningState& warn);
+    void drawBoeingMcp(float x, float y, float w, float h, const CockpitTelemetry& tel);
+    void drawAirbusFcu(float x, float y, float w, float h, const CockpitTelemetry& tel);
+    void drawFighterHud(float x, float y, float w, float h, const CockpitTelemetry& tel, const CockpitWarningState& warn);
+    // Authentic general-aviation analog panel + GNS-style navigator (Cessna 172, 1024x512 atlas)
+    void drawCessnaPanel(const CockpitTelemetry& tel, const CockpitWarningState& warn);
 };

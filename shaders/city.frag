@@ -18,6 +18,10 @@ uniform vec3 uSunColor;
 uniform vec3 uAmbientColor;
 uniform vec3 uSkyHorizonColor;
 uniform vec3 uSkyZenithColor;
+uniform vec3 uSunColorLin;
+uniform vec3 uAmbientColorLin;
+uniform vec3 uSkyHorizonColorLin;
+uniform vec3 uSkyZenithColorLin;
 uniform float uAircraftAltitude;
 uniform float uVisibilityMeters;
 uniform float uWeatherWetness;
@@ -273,10 +277,10 @@ void main() {
     vec3 rayDir = -viewDir;
     vec3 halfVec = normalize(sunDir + viewDir);
 
-    vec3 sunColLin  = toLinear(min(uSunColor, vec3(1.0))) * max(max(uSunColor.r, max(uSunColor.g, uSunColor.b)), 1.0);
-    vec3 ambientLin = toLinear(uAmbientColor);
-    vec3 horizonLin = toLinear(uSkyHorizonColor);
-    vec3 zenithLin  = toLinear(uSkyZenithColor);
+    vec3 sunColLin  = uSunColorLin;
+    vec3 ambientLin = uAmbientColorLin;
+    vec3 horizonLin = uSkyHorizonColorLin;
+    vec3 zenithLin  = uSkyZenithColorLin;
 
     float specPow = 28.0;
     float specStrength = 0.08;
@@ -337,10 +341,20 @@ void main() {
             specStrength = 0.07 + uWeatherWetness * 0.28;
             reflBlend = uWeatherWetness * 0.12;
         } else if (gType == 14) {
-            // Urban parkland & Ethiopian highland turf (warm muted savanna-olive lawn with soft mowing nuance)
-            float lawnVar = fbm2(vTexCoord * 0.20);
-            float stripe = sin((vTexCoord.x + vTexCoord.y * 0.3) * 0.22) * 0.010;
-            albedo = toLinear(vec3(0.16, 0.28, 0.13) + vec3((lawnVar - 0.5) * 0.045, stripe + (lawnVar - 0.5) * 0.050, (lawnVar - 0.5) * 0.025));
+            // Urban parkland, HAAB airport turf & Ethiopian highland lawn: world-locked multi-scale
+            // patches, mowing bands and fine grain so large grass fields never read as flat fill
+            vec2 gxz = vWorldPos.xz + uCityWorldOffset;
+            float lawnPatch = fbm2(gxz * 0.0085 + vec2(3.1, 7.7));          // ~120 m tonal patches
+            float lawnClump = fbm2(gxz * 0.038 + vec2(11.3, 2.9));          // ~26 m clumps
+            float lawnFine  = smoothNoise(gxz * 0.33) * 0.55 + smoothNoise(gxz * 1.15) * 0.45; // m-scale grain
+            float stripe    = sin((gxz.x * 0.94 + gxz.y * 0.34) * 0.11) * 0.009; // mowing bands
+            float dry       = smoothstep(0.58, 0.84, lawnPatch * 0.65 + lawnClump * 0.35);
+            vec3 lawn = vec3(0.150, 0.270, 0.125);
+            lawn += vec3((lawnClump - 0.5) * 0.050 + (lawnPatch - 0.5) * 0.035 + (lawnFine - 0.5) * 0.040,
+                         stripe + (lawnClump - 0.5) * 0.060 + (lawnPatch - 0.5) * 0.050 + (lawnFine - 0.5) * 0.055,
+                         (lawnClump - 0.5) * 0.028 + (lawnFine - 0.5) * 0.024);
+            lawn = mix(lawn, vec3(0.30, 0.29, 0.165) + vec3((lawnFine - 0.5) * 0.05), dry * 0.32);
+            albedo = toLinear(lawn);
             specStrength = 0.02;
         } else if (gType == 15) {
             // Architectural concrete bridge viaducts, curbs & parapets
@@ -409,9 +423,9 @@ void main() {
             float furrowDir = (fract(patchRnd * 7.3) > 0.5) ? vTexCoord.x : vTexCoord.y;
             float furrow = sin(furrowDir * 1.6 + fbm2(vTexCoord * 0.05) * 2.2) * 0.016;
             float soilMicro = (fbm2(vTexCoord * 0.28) - 0.5) * 0.045;
-            vec3 soil = vec3(0.21, 0.17, 0.12);
-            vec3 cropGold = vec3(0.32, 0.29, 0.16);
-            vec3 cropGreen = vec3(0.16, 0.25, 0.12);
+            vec3 soil = vec3(0.26, 0.215, 0.155);
+            vec3 cropGold = vec3(0.33, 0.30, 0.17);
+            vec3 cropGreen = vec3(0.18, 0.27, 0.13);
             vec3 fieldTint = (patchRnd < 0.40) ? soil : ((patchRnd < 0.78) ? cropGreen : cropGold);
             albedo = toLinear(fieldTint + vec3(furrow + soilMicro));
             specStrength = 0.02;

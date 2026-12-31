@@ -21,18 +21,22 @@ std::array<AirframeProbe, 7> buildAirframeProbes(const Aircraft& aircraft) {
     const glm::dvec3 right(aircraft.getRight());
     const glm::dvec3 up(aircraft.getUp());
 
+    const AircraftSpec& spec = aircraft.getSpec();
     const double gearProg = static_cast<double>(aircraft.getGearDeployProgress());
-    const double bellyOff = 0.58 + 0.36 * gearProg;
+    const double bellyOff = static_cast<double>(spec.bellyClearanceM - 0.36f * (1.0f - static_cast<float>(gearProg)));
     const double bellyPad = 0.04 + 0.14 * gearProg;
+    const double heightScale = static_cast<double>(spec.heightM) / 4.2;
+    const double cabinHeight = 0.55 * heightScale;
+    const double cabinPad = std::min(1.6, 0.85 * heightScale);
 
     return {{
-        { pos - up * bellyOff,             bellyPad }, // Main gear / belly bottom
-        { pos + fwd * 6.75,                0.45 }, // Nose radome tip
-        { pos - fwd * 6.50 + up * 2.55,    0.50 }, // T-tail fin top
-        { pos - fwd * 6.40 - up * 0.35,    0.30 }, // Aft ventral tail
-        { pos - right * 6.75 + up * 0.25,  0.38 }, // Left wingtip
-        { pos + right * 6.75 + up * 0.25,  0.38 }, // Right wingtip
-        { pos + up * 0.55,                 0.85 }  // Mid fuselage cabin
+        { pos - up * bellyOff,                                         bellyPad }, // Main gear / belly bottom
+        { pos + fwd * static_cast<double>(spec.probeNoseForwardM),     0.45 },     // Nose radome tip
+        { pos - fwd * static_cast<double>(spec.probeTailAftM) + up * static_cast<double>(spec.probeTailTopM), 0.50 }, // Tail fin top
+        { pos - fwd * static_cast<double>(spec.probeTailAftM) * 0.985 - up * 0.35 * heightScale, 0.30 }, // Aft ventral tail
+        { pos - right * static_cast<double>(spec.probeWingHalfSpanM) + up * static_cast<double>(spec.probeWingHeightM), 0.38 }, // Left wingtip
+        { pos + right * static_cast<double>(spec.probeWingHalfSpanM) + up * static_cast<double>(spec.probeWingHeightM), 0.38 }, // Right wingtip
+        { pos + up * cabinHeight,                                      cabinPad } // Mid fuselage cabin
     }};
 }
 

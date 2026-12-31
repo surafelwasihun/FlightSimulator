@@ -51,6 +51,7 @@ struct TerrainChunk {
     GLuint vbo = 0;
     GLuint ebo = 0;
     uint32_t indexCount = 0;
+    uint32_t shadowIndexCount = 0; // Half-resolution grid for distant shadow cascades
 
     GLuint waterVao = 0;
     GLuint waterVbo = 0;
@@ -84,7 +85,8 @@ public:
                      const glm::dvec3& cameraWorldPos) const;
     void renderShadowCascade(const Shader& shadowShader,
                              const glm::dvec3& cameraWorldPos,
-                             const glm::mat4& lightViewProj) const;
+                             const glm::mat4& lightViewProj,
+                             bool lowDetail = false) const;
 
     // Exact triangle-interpolated height and normal queries across infinite chunk boundaries
     float getHeightAt(double worldX, double worldZ) const;
@@ -106,7 +108,7 @@ private:
     float m_waterLevel = 0.0f;
     int m_loadRadius = 4;           // Loads 9x9+ grid (~4.3 km radius in every direction)
     int m_unloadRadius = 6;         // Unloads distant chunks beyond 6 chunk radii
-    int m_maxChunksPerFrame = 4;    // Prevents frame hitches during rapid flight
+    int m_maxChunksPerFrame = 2;    // Prevents frame hitches during rapid flight
     uint32_t m_seed = 42u;
     uint32_t m_citySeed = 1337u;
 
@@ -115,6 +117,8 @@ private:
     GLuint m_sharedEbo = 0;
     std::vector<uint32_t> m_sharedWaterIndices;
     GLuint m_sharedWaterEbo = 0;
+    std::vector<uint32_t> m_sharedShadowIndices; // Step-2 grid reusing the same vertex buffer
+    GLuint m_sharedShadowEbo = 0;
 
     std::unordered_map<ChunkCoord, TerrainChunk, ChunkCoordHash> m_chunks;
     mutable std::vector<std::pair<float, const TerrainChunk*>> m_visibleChunks;

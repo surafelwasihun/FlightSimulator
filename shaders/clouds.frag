@@ -12,6 +12,9 @@ uniform vec3 uSunDir;
 uniform vec3 uSunColor;
 uniform vec3 uSkyHorizonColor;
 uniform vec3 uSkyZenithColor;
+uniform vec3 uSunColorLin;
+uniform vec3 uSkyHorizonColorLin;
+uniform vec3 uSkyZenithColorLin;
 uniform float uCloudDarkness;
 uniform float uNightFactor;
 uniform float uLightningFlash;
@@ -58,9 +61,9 @@ void main() {
     vec3 rayDir = normalize(vWorldPos - uCameraPos);
     float sunAlign = max(dot(rayDir, normalize(uSunDir)), 0.0);
 
-    vec3 sunColLin  = toLinear(min(uSunColor, vec3(1.0))) * max(max(uSunColor.r, max(uSunColor.g, uSunColor.b)), 1.0);
-    vec3 horizonLin = toLinear(uSkyHorizonColor);
-    vec3 zenithLin  = toLinear(uSkyZenithColor);
+    vec3 sunColLin  = uSunColorLin;
+    vec3 horizonLin = uSkyHorizonColorLin;
+    vec3 zenithLin  = uSkyZenithColorLin;
 
     float lightProfile = clamp(vSunHeightBias * 0.78 + billow * 0.30, 0.0, 1.0);
     vec3 litCrown = mix(vec3(0.95, 0.97, 1.00), sunColLin * 1.06, 0.36);

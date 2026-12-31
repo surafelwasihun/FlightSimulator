@@ -83,6 +83,7 @@ public:
 
     // Parameter Selector & Adjustments ([F7] cycle, [-]/[=] step)
     void cycleSelectedBug();
+    void setSelectedBug(ApBugSelect bug) { m_state.selectedBug = bug; }
     void adjustSelectedBug(int directionSign);
     void setTargetHeadingDeg(float deg);
     void setTargetAltitudeFt(float altFt);
@@ -111,6 +112,9 @@ private:
     AutopilotState m_state{};
     float m_disconnectBannerTimer = 0.0f;
     float m_manualOverrideHoldSec = 0.0f;
+    // ILS localizer deviation-rate damping (prevents beam overshoot on heavy, slower-rolling aircraft)
+    float m_ilsLocPrevDots = 0.0f;
+    float m_ilsLocDotsRate = 0.0f;
 
     static float wrap360(float deg);
     static float wrapSigned180(float deg);

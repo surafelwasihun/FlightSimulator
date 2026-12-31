@@ -17,6 +17,10 @@ uniform vec3 uSunColor;
 uniform vec3 uAmbientColor;
 uniform vec3 uSkyHorizonColor;
 uniform vec3 uSkyZenithColor;
+uniform vec3 uSunColorLin;
+uniform vec3 uAmbientColorLin;
+uniform vec3 uSkyHorizonColorLin;
+uniform vec3 uSkyZenithColorLin;
 uniform float uAircraftAltitude;
 uniform float uVisibilityMeters;
 uniform float uWeatherWetness;
@@ -329,10 +333,10 @@ void main() {
     vec3 viewDir = toCam / fragDist;
     vec3 rayDir = -viewDir;
 
-    vec3 sunColorLin = toLinear(min(uSunColor, vec3(1.0))) * max(max(uSunColor.r, max(uSunColor.g, uSunColor.b)), 1.0);
-    vec3 ambientLin  = toLinear(uAmbientColor);
-    vec3 horizonLin  = toLinear(uSkyHorizonColor);
-    vec3 zenithLin   = toLinear(uSkyZenithColor);
+    vec3 sunColorLin = uSunColorLin;
+    vec3 ambientLin  = uAmbientColorLin;
+    vec3 horizonLin  = uSkyHorizonColorLin;
+    vec3 zenithLin   = uSkyZenithColorLin;
 
     if (uIsWater) {
         // Multi-directional periodic ripples across chunk UVs (seamless + animated)

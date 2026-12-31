@@ -71,6 +71,8 @@ struct AirTrafficAgent {
     double worldX = 0.0;
     double worldZ = 0.0;
     float yawRad = 0.0f;
+    bool alive = true;
+    float respawnTimer = 0.0f;
 };
 
 // Rotated-footprint building box used for smooth 3D aircraft collision resolution
@@ -292,6 +294,11 @@ public:
                                    double worldZ,
                                    float searchRadius,
                                    std::vector<BuildingCollider>& outColliders) const;
+
+    // Destructible ambient air traffic (missile targets)
+    int getAirTrafficCount() const { return static_cast<int>(m_airTraffic.size()); }
+    bool getAirTrafficPosition(int index, glm::dvec3& outPos, float& outRadius) const;
+    bool destroyAirTraffic(int index);
 
     void gatherVehicleColliders(double worldX,
                                 double worldZ,

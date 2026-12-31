@@ -10,6 +10,7 @@ uniform vec3 uSunColor;
 uniform vec3 uAmbientColor;
 uniform float uBacklight;
 uniform float uNightFactor;
+uniform float uHudGlass; // 1.0 for the transparent fighter HUD combiner glass quad
 
 out vec4 FragColor;
 
@@ -39,6 +40,16 @@ void main() {
 
     // Subtle warm incandescent instrument night tint when dimmed at night
     vec3 backlightTint = mix(vec3(1.0), vec3(0.95, 0.98, 1.02), uNightFactor * 0.5);
+    if (uHudGlass > 0.5) {
+        // HUD combiner glass: only the glyph pixels are drawn (alpha from atlas); empty glass is discarded
+        // so the sky and terrain passes that follow leave the rest of the combiner clear.
+        float a = tex.a;
+        if (a < 0.04) discard;
+        vec3 hudCol = texLin * 3.0 * (0.65 + 0.75 * clamp(uBacklight, 0.25, 1.0)) * (0.75 + 0.45 * (1.0 - uNightFactor));
+        FragColor = vec4(hudCol, clamp(a * 2.0, 0.0, 1.0));
+        return;
+    }
+
     vec3 lit = texLin * glassVignette * (dayIllum + backlightTint * emisScale) + sunLin * glint;
     FragColor = vec4(lit, 1.0);
 }

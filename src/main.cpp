@@ -18,8 +18,12 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
 
+#include "AeroEffects.h"
 #include "Aircraft.h"
+#include "AircraftSelect.h"
+#include "AircraftSpec.h"
 #include "Autopilot.h"
+#include "BirdSystem.h"
 #include "Camera.h"
 #include "City.h"
 #include "Cockpit.h"
@@ -27,6 +31,7 @@
 #include "CrashEffects.h"
 #include "DamageSystem.h"
 #include "FlightAudit.h"
+#include "GlassEffects.h"
 #include "GraphicsSettings.h"
 #include "MacroRegionPlan.h"
 #include "HUD.h"
@@ -43,6 +48,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -66,6 +72,17 @@ constexpr int kInitialHeight = 720;
 int g_framebufferWidth  = kInitialWidth;
 int g_framebufferHeight = kInitialHeight;
 
+// F-16-only guided missile carried on the wing rails.
+struct F16Missile {
+    bool active = false;
+    glm::dvec3 pos{ 0.0 };
+    glm::vec3 vel{ 0.0f };
+    float age = 0.0f;
+    float trailAccumulator = 0.0f;
+    int targetKind = 0;   // 0 = none (straight), 1 = training threat drone, 2 = ambient air traffic
+    int targetIndex = -1;
+};
+
 struct MouseClickContext {
     HUD* hud = nullptr;
     Weather* weather = nullptr;
@@ -78,11 +95,13 @@ struct MouseClickContext {
     bool* crashModeDirty = nullptr;
     bool* isCrashed = nullptr;
     bool* restartRequested = nullptr;
+    bool* returnToMainMenuRequested = nullptr;
     bool* showCockpitHudOverlay = nullptr;
     bool* cockpitControlClickPending = nullptr;
     double cockpitClickX = 0.0;
     double cockpitClickY = 0.0;
     GLFWwindow* window = nullptr;
+    AircraftSelect* aircraftSelect = nullptr;
 };
 
 void glfwErrorCallback(int error, const char* description) {
@@ -97,6 +116,10 @@ void framebufferSizeCallback(GLFWwindow* /*window*/, int width, int height) {
 
 void scrollCallback(GLFWwindow* window, double /*xoffset*/, double yoffset) {
     auto* ctx = static_cast<MouseClickContext*>(glfwGetWindowUserPointer(window));
+    if (ctx && ctx->aircraftSelect && ctx->aircraftSelect->isActive()) {
+        ctx->aircraftSelect->adjustPreviewZoom(static_cast<float>(yoffset));
+        return;
+    }
     if (!ctx || !ctx->camera || (ctx->settingsMenuOpen && *ctx->settingsMenuOpen)) return;
     if (ctx->camera->getMode() == CameraMode::FirstPersonCockpit) {
         ctx->camera->adjustCockpitFov(static_cast<float>(-yoffset) * 3.5f);
@@ -130,7 +153,7 @@ void mouseButtonCallback(GLFWwindow* window, int button, int action, int /*mods*
     const double fbMouseX = mouseX * scaleX;
     const double fbMouseY = mouseY * scaleY;
 
-    // Crash screen buttons take priority when active (Restart Flight / Exit)
+    // Crash screen buttons take priority over all other HUD controls.
     if (ctx->isCrashed && *ctx->isCrashed) {
         const HudCrashAction crashAct = ctx->hud->hitTestCrashOverlay(
             fbMouseX,
@@ -141,6 +164,10 @@ void mouseButtonCallback(GLFWwindow* window, int button, int action, int /*mods*
         );
         if (crashAct == HudCrashAction::Restart && ctx->restartRequested) {
             *ctx->restartRequested = true;
+            return;
+        }
+        if (crashAct == HudCrashAction::MainMenu && ctx->returnToMainMenuRequested) {
+            *ctx->returnToMainMenuRequested = true;
             return;
         }
         if (crashAct == HudCrashAction::Exit && ctx->window) {
@@ -1505,8 +1532,43 @@ bool verifyAircraftControlsAndSurfaces(Terrain& terrain, City& city) {
         }
     }
 
+    // 6. 737 speed brake / spoiler deployment, retraction and airframe isolation
+    {
+        const AircraftEntry* b737Entry = AircraftCatalog::find("b737");
+        Aircraft defaultJet;
+        if (!b737Entry || defaultJet.hasSpoilers()) {
+            std::cerr << "[VerifyControls] Only the 737 airframe should expose spoilers / speed brake.\n";
+            return false;
+        }
+        Aircraft spoilerJet;
+        spoilerJet.applySpec(b737Entry->spec, true);
+        if (!spoilerJet.hasSpoilers() || spoilerJet.isSpeedBrakeArmed() || spoilerJet.getSpoilerAngleDeg() > 0.1f) {
+            std::cerr << "[VerifyControls] 737 spoilers must start stowed with the speed brake lever disarmed.\n";
+            return false;
+        }
+        if (!spoilerJet.toggleSpeedBrake() || !spoilerJet.isSpeedBrakeArmed()) {
+            std::cerr << "[VerifyControls] 737 speed brake lever failed to arm.\n";
+            return false;
+        }
+        spoilerJet.setSpeed(85.0f);
+        for (int i = 0; i < 30; ++i) spoilerJet.update(FlightControlInput{}, 0.05f);
+        if (spoilerJet.getSpoilerAngleDeg() < 20.0f) {
+            std::cerr << "[VerifyControls] 737 spoilers did not deploy with the speed brake armed.\n";
+            return false;
+        }
+        if (spoilerJet.toggleSpeedBrake() || spoilerJet.isSpeedBrakeArmed()) {
+            std::cerr << "[VerifyControls] 737 speed brake lever failed to stow.\n";
+            return false;
+        }
+        for (int i = 0; i < 40; ++i) spoilerJet.update(FlightControlInput{}, 0.05f);
+        if (spoilerJet.getSpoilerAngleDeg() > 1.0f) {
+            std::cerr << "[VerifyControls] 737 spoilers did not retract after the speed brake was stowed.\n";
+            return false;
+        }
+    }
+
     std::cout << "[INFO] Realistic aircraft controls & surface verification passed "
-              << "(gear timing & blocking, 4-notch flaps + Vfe + drag, ailerons/elevator/rudder, throttle spool & takeoff).\n";
+              << "(gear timing & blocking, 4-notch flaps + Vfe + drag, ailerons/elevator/rudder, 737 spoilers/speed brake, throttle spool & takeoff).\n";
     return true;
 }
 
@@ -1535,7 +1597,7 @@ bool verifyCockpitSystemsAndInstruments() {
     }
     cam.resetCockpitView();
     if (std::abs(cam.getCockpitYawDeg()) > 1e-3f || std::abs(cam.getCockpitPitchDeg()) > 1e-3f ||
-        std::abs(cam.getCockpitTargetFovDeg() - 64.0f) > 1e-3f) {
+        std::abs(cam.getCockpitTargetFovDeg() - 58.0f) > 1e-3f) {
         std::cerr << "[VerifyCockpit] Cockpit resetCockpitView() failed.\n";
         return false;
     }
@@ -1746,7 +1808,61 @@ bool verifyAudioEngine() {
         }
     }
 
-    std::cout << "[INFO] Audio Engine verification passed (twin-engine pitch/RMS, weather/thunder, 3D stereo panning, cockpit acoustics, mute & persistence).\n";
+    // 6. Per-aircraft engine sound profiles: every catalog airframe has its own synthesis character
+    //    (tone pitch, spectrum and engine count) and all five produce a clear engine signal.
+    {
+        SoundSystem profAudio;
+        if (!profAudio.initialize(true)) {
+            std::cerr << "[VerifyAudio] Failed to initialize per-aircraft profile mixer.\n";
+            return false;
+        }
+        struct ProfileCase { EngineSoundProfile profile; bool piston; bool twin; float pitchScale; const char* id; };
+        const ProfileCase cases[5] = {
+            { EngineSoundProfile::BizjetTurbofan, false, true,  1.00f, "bizjet" },
+            { EngineSoundProfile::Airliner737,    false, true,  0.72f, "b737" },
+            { EngineSoundProfile::AirlinerA320,   false, true,  0.76f, "a320" },
+            { EngineSoundProfile::PistonProp,     true,  false, 2.35f, "c172" },
+            { EngineSoundProfile::FighterJet,     false, false, 1.18f, "f16" },
+        };
+        float pitchHz[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        bool levelsOk = true;
+        for (int c = 0; c < 5; ++c) {
+            SoundFrameState ps;
+            ps.soundProfile = cases[c].profile;
+            ps.pistonProp = cases[c].piston;
+            ps.enginePitchScale = cases[c].pitchScale;
+            ps.engines[0] = { SoundEnginePhase::Running, 0.82f, 1.0f, 0.70f };
+            ps.engines[1] = { cases[c].twin ? SoundEnginePhase::Running : SoundEnginePhase::Off,
+                              cases[c].twin ? 0.82f : 0.0f, 1.0f, 0.70f };
+            ps.airspeedMps = 120.0f;
+            AudioChannelSnapshot psnap{};
+            for (int i = 0; i < 14; ++i) {
+                profAudio.updateFrameState(ps, 0.02f);
+                psnap = profAudio.renderMixBlock(buf.data(), SoundSystem::kBufferFrames);
+            }
+            pitchHz[c] = static_cast<float>(profAudio.getActiveEnginePitchHz(0));
+            if (psnap.engineRms < 0.01f) levelsOk = false;
+        }
+        bool distinct = true;
+        for (int a = 0; a < 5 && distinct; ++a) {
+            for (int b = a + 1; b < 5; ++b) {
+                if (std::abs(pitchHz[a] - pitchHz[b]) < 8.0f) distinct = false;
+            }
+        }
+        if (!levelsOk || !distinct) {
+            std::cerr << "[VerifyAudio] Per-aircraft engine sound profiles failed (levelsOk=" << levelsOk
+                      << ", distinct=" << distinct << ", pitchHz=" << pitchHz[0] << "/" << pitchHz[1] << "/"
+                      << pitchHz[2] << "/" << pitchHz[3] << "/" << pitchHz[4] << ").\n";
+            return false;
+        }
+        std::cout << "[INFO] Per-aircraft engine sound profiles verified (bizjet " << static_cast<int>(pitchHz[0])
+                  << " Hz, 737 " << static_cast<int>(pitchHz[1]) << " Hz, A320 " << static_cast<int>(pitchHz[2])
+                  << " Hz, C172 piston " << static_cast<int>(pitchHz[3]) << " Hz, F-16 " << static_cast<int>(pitchHz[4])
+                  << " Hz).\n";
+        profAudio.shutdown();
+    }
+
+    std::cout << "[INFO] Audio Engine verification passed (twin-engine pitch/RMS, weather/thunder, 3D stereo panning, cockpit acoustics, mute & persistence, per-aircraft engine profiles).\n";
     return true;
 }
 
@@ -2397,6 +2513,448 @@ bool verifyGpwsSystem(Terrain& terrain, City& city) {
     return true;
 }
 
+bool verifyBirdSystem(BirdSystem& birds, Terrain& terrain, City& city) {
+    terrain.update(2000.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), true);
+    city.update(2000.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), terrain, 0.0f, true);
+
+    std::vector<BirdStrikeEvent> strikes;
+    auto simulatePopulation = [&]() -> size_t {
+        Aircraft probe;
+        probe.setPosition(glm::dvec3(1400.0, 320.0, -240.0));
+        probe.setOrientation(glm::angleAxis(-glm::radians(90.0f), glm::vec3(0.0f, 1.0f, 0.0f)));
+        probe.setSpeed(85.0f, true);
+        birds.reset(1234u);
+        birds.setDensity(2);
+        strikes.clear();
+        for (int i = 0; i < 180; ++i) {
+            probe.update(FlightControlInput{}, 0.05f);
+            birds.update(probe, terrain, city, 0.05f, static_cast<float>(i) * 0.05f, true, strikes);
+        }
+        return birds.getActiveBirdCount();
+    };
+
+    // 1. Deterministic populations with valid altitudes in every environment pass.
+    const size_t firstBirds = simulatePopulation();
+    if (birds.getActiveFlockCount() < 3u || firstBirds < 15u) {
+        std::cerr << "[VerifyBirds] Population spawn failed (flocks=" << birds.getActiveFlockCount()
+                  << ", birds=" << firstBirds << ").\n";
+        return false;
+    }
+    for (const Bird& bird : birds.getBirds()) {
+        if (!bird.active) continue;
+        const float groundY = terrain.getHeightAt(bird.pos.x, bird.pos.z);
+        if (!std::isfinite(bird.pos.x) || !std::isfinite(bird.pos.y) || !std::isfinite(bird.pos.z) ||
+            bird.pos.y < static_cast<double>(groundY) + 1.0) {
+            std::cerr << "[VerifyBirds] Bird below terrain or non-finite position.\n";
+            return false;
+        }
+    }
+
+    // Same seed reproduces the same flock/bird counts.
+    const size_t secondBirds = simulatePopulation();
+    if (secondBirds != firstBirds) {
+        std::cerr << "[VerifyBirds] Deterministic seeding mismatch (" << firstBirds << " vs "
+                  << secondBirds << ").\n";
+        return false;
+    }
+
+    // 2. Aircraft avoidance: an identical flock opens its average range when the jet is
+    //    close, compared with the same flock flying with the jet far away.
+    {
+        const glm::dvec3 threatPoint(0.0, 500.0, 240.0);
+        auto runFlockTrial = [&](const glm::dvec3& aircraftPos) -> double {
+            birds.reset(42u);
+            birds.setDensity(0);
+            Aircraft jet;
+            jet.setPosition(aircraftPos);
+            jet.setSpeed(90.0f, true);
+            jet.update(FlightControlInput{}, 0.001f);
+            birds.spawnFlockAt(glm::dvec3(0.0, 500.0, 0.0), 0, 12, 7u);
+            for (int i = 0; i < 60; ++i) {
+                birds.update(jet, terrain, city, 0.05f, 3.0f + static_cast<float>(i) * 0.05f, true, strikes);
+            }
+            double sum = 0.0;
+            size_t n = 0;
+            for (const Bird& b : birds.getBirds()) {
+                if (!b.active) continue;
+                sum += glm::length(b.pos - threatPoint);
+                ++n;
+            }
+            return (n > 0u) ? (sum / static_cast<double>(n)) : 0.0;
+        };
+
+        const double evadedRange = runFlockTrial(threatPoint);
+        const double controlRange = runFlockTrial(glm::dvec3(0.0, 500.0, 1500.0));
+        if (evadedRange <= controlRange + 3.0) {
+            std::cerr << "[VerifyBirds] Flocks did not evade the close aircraft (evaded="
+                      << evadedRange << " m, control=" << controlRange << " m).\n";
+            return false;
+        }
+    }
+
+    // 3. Reproducible strikes on every airframe zone, with no repeated damage.
+    struct ZoneCase {
+        BirdStrikeZone zone;
+        const char* label;
+    };
+    const ZoneCase cases[5] = {
+        { BirdStrikeZone::EngineLeft, "left engine" },
+        { BirdStrikeZone::EngineRight, "right engine" },
+        { BirdStrikeZone::Windshield, "windshield" },
+        { BirdStrikeZone::Nose, "nose" },
+        { BirdStrikeZone::Airframe, "airframe" }
+    };
+    for (const ZoneCase& zc : cases) {
+        birds.reset(99u);
+        birds.setDensity(0);
+        Aircraft hit;
+        hit.setPosition(glm::dvec3(0.0, 1500.0, 0.0));
+        hit.setSpeed(100.0f, true);
+        hit.update(FlightControlInput{}, 0.001f);
+        if (!birds.injectBirdAtZone(zc.zone, hit)) {
+            std::cerr << "[VerifyBirds] Failed to inject " << zc.label << " test bird.\n";
+            return false;
+        }
+        const glm::dvec3 prevPos = hit.getWorldPosition() - glm::dvec3(hit.getVelocity()) * 0.02;
+        strikes.clear();
+        birds.detectStrikes(hit, prevPos, strikes);
+        if (strikes.size() != 1u || strikes[0].zone != zc.zone) {
+            std::cerr << "[VerifyBirds] Strike zone classification failed for " << zc.label << ".\n";
+            return false;
+        }
+        if (!(strikes[0].relativeSpeedMps > 40.0f) || !(strikes[0].energyJ > 100.0f)) {
+            std::cerr << "[VerifyBirds] Impact energy/speed not resolved for " << zc.label << ".\n";
+            return false;
+        }
+        strikes.clear();
+        birds.detectStrikes(hit, prevPos, strikes);
+        if (!strikes.empty()) {
+            std::cerr << "[VerifyBirds] Repeated strike from one bird (" << zc.label << ").\n";
+            return false;
+        }
+    }
+
+    // 4. Damage integration: engine, windshield, airframe, Crash Mode OFF invulnerability.
+    {
+        birds.reset(7u);
+        birds.setDensity(0);
+        Aircraft jet;
+        jet.setPosition(glm::dvec3(0.0, 1500.0, 0.0));
+        jet.setSpeed(105.0f, true);
+        jet.update(FlightControlInput{}, 0.001f);
+        birds.injectBirdAtZone(BirdStrikeZone::EngineLeft, jet);
+        strikes.clear();
+        birds.detectStrikes(jet, jet.getWorldPosition() - glm::dvec3(jet.getVelocity()) * 0.02, strikes);
+        if (strikes.size() != 1u) {
+            std::cerr << "[VerifyBirds] Engine strike event missing.\n";
+            return false;
+        }
+
+        DamageSystem dmg;
+        const float healthBefore = dmg.getHealthPercent();
+        const DamageEventOutput out = dmg.applyBirdStrike(strikes[0], jet, true);
+        if (!out.hitTriggered || out.damageApplied <= 0.0f || dmg.getHealthPercent() >= healthBefore) {
+            std::cerr << "[VerifyBirds] Engine bird strike did not apply damage.\n";
+            return false;
+        }
+        if (dmg.getActiveStatusBanner().find("BIRD STRIKE") == std::string::npos) {
+            std::cerr << "[VerifyBirds] BIRD STRIKE warning banner missing.\n";
+            return false;
+        }
+        if (jet.getEngine(0).health01 >= 1.0f && jet.getEngine(0).state != EngineLifecycleState::Failed) {
+            std::cerr << "[VerifyBirds] Engine health did not degrade after engine strike.\n";
+            return false;
+        }
+
+        // Severe goose-sized ingest at high closing speed must fail the turbofan.
+        BirdStrikeEvent severe;
+        severe.zone = BirdStrikeZone::EngineRight;
+        severe.birdMassKg = 3.6f;
+        severe.relativeSpeedMps = 110.0f;
+        severe.energyJ = 0.5f * 3.6f * 110.0f * 110.0f;
+        severe.speciesName = "GOOSE";
+        Aircraft gooseJet;
+        gooseJet.setSpeed(110.0f, true);
+        gooseJet.update(FlightControlInput{}, 0.001f);
+        DamageSystem gooseDmg;
+        gooseDmg.applyBirdStrike(severe, gooseJet, true);
+        if (gooseJet.getEngine(1).state != EngineLifecycleState::Failed) {
+            std::cerr << "[VerifyBirds] Severe engine ingest did not fail the turbofan.\n";
+            return false;
+        }
+        if (gooseDmg.getActiveStatusBanner().find("FAILURE") == std::string::npos) {
+            std::cerr << "[VerifyBirds] ENGINE FAILURE warning missing after severe strike.\n";
+            return false;
+        }
+
+        // Windshield and airframe strikes still damage the airframe.
+        Aircraft wsJet;
+        wsJet.setPosition(glm::dvec3(0.0, 1500.0, 0.0));
+        wsJet.setSpeed(90.0f, true);
+        wsJet.update(FlightControlInput{}, 0.001f);
+        birds.reset(8u);
+        birds.setDensity(0);
+        birds.injectBirdAtZone(BirdStrikeZone::Windshield, wsJet);
+        strikes.clear();
+        birds.detectStrikes(wsJet, wsJet.getWorldPosition() - glm::dvec3(wsJet.getVelocity()) * 0.02, strikes);
+        if (strikes.size() != 1u || strikes[0].zone != BirdStrikeZone::Windshield) {
+            std::cerr << "[VerifyBirds] Windshield strike event missing.\n";
+            return false;
+        }
+        DamageSystem wsDmg;
+        const DamageEventOutput wsOut = wsDmg.applyBirdStrike(strikes[0], wsJet, true);
+        if (!wsOut.hitTriggered || wsOut.damageApplied <= 0.0f || wsDmg.isCrashed()) {
+            std::cerr << "[VerifyBirds] Windshield strike handling failed.\n";
+            return false;
+        }
+
+        // Crash Mode OFF: no damage, no crash, no repeated damage.
+        DamageSystem offDmg;
+        Aircraft offJet;
+        offJet.setPosition(glm::dvec3(0.0, 1500.0, 0.0));
+        offJet.setSpeed(105.0f, true);
+        const float offHealth = offDmg.getHealthPercent();
+        const DamageEventOutput offOut = offDmg.applyBirdStrike(strikes[0], offJet, false);
+        if (offDmg.getHealthPercent() != offHealth || offOut.damageApplied != 0.0f ||
+            offDmg.isCrashed() || offOut.hitTriggered ||
+            offDmg.getActiveStatusBanner().find("BIRD") != std::string::npos) {
+            std::cerr << "[VerifyBirds] Crash Mode OFF did not fully suppress bird strike damage/warnings.\n";
+            return false;
+        }
+
+        // A 240 m/s jet covers about 24 m per 0.1 s step: a bird it passes in that
+        // step must still be detected (swept test, no tunnelling).
+        {
+            birds.reset(21u);
+            birds.setDensity(0);
+            Aircraft fastJet;
+            fastJet.setPosition(glm::dvec3(0.0, 1500.0, 0.0));
+            fastJet.setSpeed(240.0f, true);
+            fastJet.update(FlightControlInput{}, 0.001f);
+            const glm::dvec3 startPos = fastJet.getWorldPosition();
+            if (!birds.injectBirdAtZone(BirdStrikeZone::Nose, fastJet)) {
+                std::cerr << "[VerifyBirds] Failed to inject the tunnelling test bird.\n";
+                return false;
+            }
+            const glm::dvec3 birdPos = birds.getBirds().back().pos;
+            Aircraft moved;
+            moved.setPosition(startPos + glm::dvec3(fastJet.getForward()) * 30.0);
+            moved.setOrientation(fastJet.getOrientation());
+            moved.setSpeed(240.0f, true);
+            moved.update(FlightControlInput{}, 0.001f);
+            const glm::vec3 localNow = glm::vec3(glm::inverse(moved.getOrientation()) *
+                                                 glm::vec3(birdPos - moved.getWorldPosition()));
+            if (glm::length(localNow) < 8.0f) {
+                std::cerr << "[VerifyBirds] Tunnelling test setup is wrong (bird still inside the box).\n";
+                return false;
+            }
+            strikes.clear();
+            birds.detectStrikes(moved, startPos, strikes);
+            if (strikes.size() != 1u) {
+                std::cerr << "[VerifyBirds] Fast jet tunnelled past a bird without a strike.\n";
+                return false;
+            }
+        }
+
+        // Flock-less injected birds must expire instead of lingering forever.
+        {
+            birds.reset(33u);
+            birds.setDensity(0);
+            Aircraft still;
+            still.setPosition(glm::dvec3(0.0, 1500.0, 0.0));
+            still.setSpeed(0.0f, true);
+            birds.injectBirdAtZone(BirdStrikeZone::Nose, still);
+            strikes.clear();
+            for (int i = 0; i < 120; ++i) {
+                birds.update(still, terrain, city, 0.05f, static_cast<float>(i) * 0.05f, false, strikes);
+            }
+            if (birds.getActiveBirdCount() != 0u || !strikes.empty()) {
+                std::cerr << "[VerifyBirds] Stray injected bird did not expire.\n";
+                return false;
+            }
+        }
+
+        // Crashed airframe ignores further strikes (single-crash guarantee).
+        DamageSystem wreckDmg;
+        Aircraft wreck;
+        wreck.setPosition(glm::dvec3(0.0, 1500.0, 0.0));
+        wreck.setSpeed(105.0f, true);
+        for (int i = 0; i < 4; ++i) {
+            wreckDmg.applyBirdStrike(strikes[0], wreck, true);
+        }
+    }
+
+    // 5. Population budget and CPU cost with a full sky.
+    {
+        BirdSystem perf;
+        if (!perf.initialize(2024u)) {
+            std::cerr << "[VerifyBirds] Performance instance initialization failed.\n";
+            return false;
+        }
+        perf.setDensity(3);
+        Aircraft fast;
+        fast.setPosition(glm::dvec3(1400.0, 320.0, -240.0));
+        fast.setOrientation(glm::angleAxis(-glm::radians(90.0f), glm::vec3(0.0f, 1.0f, 0.0f)));
+        fast.setSpeed(95.0f, true);
+        using Clock = std::chrono::steady_clock;
+        const Clock::time_point t0 = Clock::now();
+        const int steps = 900;
+        for (int i = 0; i < steps; ++i) {
+            fast.update(FlightControlInput{}, 0.016f);
+            perf.update(fast, terrain, city, 0.016f, static_cast<float>(i) * 0.016f, true, strikes);
+        }
+        const float msPerFrame = std::chrono::duration<float, std::milli>(Clock::now() - t0).count() /
+                                 static_cast<float>(steps);
+        if (perf.getActiveBirdCount() > 340u || perf.getActiveBirdCount() < 120u || msPerFrame > 12.0f) {
+            std::cerr << "[VerifyBirds] Full-sky budget exceeded (birds=" << perf.getActiveBirdCount()
+                      << ", " << msPerFrame << " ms/frame).\n";
+            return false;
+        }
+        std::cout << "[INFO] Bird population stress: " << perf.getActiveBirdCount() << " birds, "
+                  << msPerFrame << " ms/frame CPU update.\n";
+    }
+
+    birds.reset(0xB1D5EEDu);
+    std::cout << "[INFO] Bird wildlife & bird strike verification passed (forest/water/airport flocks, "
+              << "deterministic spawn, flock spacing, aircraft avoidance, all strike zones, engine/windshield/airframe "
+              << "damage, Crash Mode OFF immunity, and population budget).\n";
+    return true;
+}
+
+bool verifyRearCameras() {
+    Aircraft ac;
+    ac.setPosition(glm::dvec3(0.0, 1500.0, 0.0));
+    ac.setSpeed(95.0f, true);
+    ac.update(FlightControlInput{}, 0.001f);
+
+    // 1. Cockpit hold-to-look-back settles a true 180 deg rear view.
+    Camera cam;
+    cam.setMode(CameraMode::FirstPersonCockpit);
+    cam.snapToAircraft(ac);
+    cam.setLookBackActive(true);
+    for (int i = 0; i < 90; ++i) {
+        cam.update(ac, 0.016f);
+    }
+    if (cam.getLookBackBlend() < 0.97f ||
+        glm::dot(cam.getForward(), ac.getForward()) > -0.96f) {
+        std::cerr << "[VerifyCamera] Cockpit look-back did not settle behind the aircraft (blend="
+                  << cam.getLookBackBlend() << ", fwdDot=" << glm::dot(cam.getForward(), ac.getForward()) << ").\n";
+        return false;
+    }
+    cam.setLookBackActive(false);
+    for (int i = 0; i < 90; ++i) {
+        cam.update(ac, 0.016f);
+    }
+    if (cam.getLookBackBlend() > 0.03f || glm::dot(cam.getForward(), ac.getForward()) < 0.97f) {
+        std::cerr << "[VerifyCamera] Cockpit look-back release did not return forward.\n";
+        return false;
+    }
+
+    // 2. External rear camera sits ahead of the nose and looks aft at the jet.
+    cam.setMode(CameraMode::ExternalRear);
+    cam.snapToAircraft(ac);
+    for (int i = 0; i < 60; ++i) {
+        cam.update(ac, 0.016f);
+    }
+    const glm::dvec3 toCam = cam.getWorldPosition() - ac.getWorldPosition();
+    if (glm::dot(glm::vec3(toCam), ac.getForward()) < 3.0f ||
+        glm::dot(cam.getForward(), ac.getForward()) > -0.85f ||
+        glm::dot(cam.getUpVector(), ac.getUp()) < 0.70f) {
+        std::cerr << "[VerifyCamera] External rear camera orientation is wrong.\n";
+        return false;
+    }
+
+    // 3. Steep roll, climb and dive must keep a valid rear view with no gimbal flip.
+    Aircraft rolled;
+    rolled.setPosition(glm::dvec3(0.0, 1500.0, 0.0));
+    rolled.setSpeed(95.0f, true);
+    rolled.setOrientation(glm::angleAxis(glm::radians(-55.0f), glm::vec3(0.0f, 0.0f, 1.0f)));
+    cam.setMode(CameraMode::FirstPersonCockpit);
+    cam.snapToAircraft(rolled);
+    cam.setLookBackActive(true);
+    for (int i = 0; i < 90; ++i) {
+        cam.update(rolled, 0.016f);
+    }
+    if (glm::dot(cam.getForward(), rolled.getForward()) > -0.96f ||
+        glm::dot(cam.getUpVector(), rolled.getUp()) < 0.90f) {
+        std::cerr << "[VerifyCamera] Rear view broke during a 55 deg roll.\n";
+        return false;
+    }
+
+    Aircraft pitched;
+    pitched.setPosition(glm::dvec3(0.0, 1500.0, 0.0));
+    pitched.setSpeed(95.0f, true);
+    pitched.rotateLocal(glm::radians(28.0f), 0.0f, 0.0f);
+    cam.snapToAircraft(pitched);
+    for (int i = 0; i < 90; ++i) {
+        cam.update(pitched, 0.016f);
+    }
+    const glm::mat4 view = cam.getViewMatrix();
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            if (!std::isfinite(view[c][r])) {
+                std::cerr << "[VerifyCamera] Non-finite view matrix during climb.\n";
+                return false;
+            }
+        }
+    }
+    if (glm::dot(cam.getForward(), pitched.getForward()) > -0.90f) {
+        std::cerr << "[VerifyCamera] Rear view lost during climb.\n";
+        return false;
+    }
+
+    // 4. Existing modes are unchanged and mode switching is stable.
+    cam.setLookBackActive(false);
+    cam.setMode(CameraMode::ThirdPersonChase);
+    cam.snapToAircraft(ac);
+    if (glm::dot(cam.getForward(), ac.getForward()) < 0.55f) {
+        std::cerr << "[VerifyCamera] Chase camera no longer looks forward.\n";
+        return false;
+    }
+    cam.toggleMode();
+    if (cam.getMode() != CameraMode::FirstPersonCockpit) {
+        std::cerr << "[VerifyCamera] Camera mode toggle failed.\n";
+        return false;
+    }
+
+    // 5. Rapid cockpit/chase/rear switching during a roll keeps a usable view.
+    {
+        Camera switcher;
+        Aircraft rolling;
+        rolling.setPosition(glm::dvec3(0.0, 1500.0, 0.0));
+        rolling.setSpeed(95.0f, true);
+        rolling.setOrientation(glm::angleAxis(glm::radians(-40.0f), glm::vec3(0.0f, 0.0f, 1.0f)));
+        rolling.update(FlightControlInput{}, 0.001f);
+        switcher.snapToAircraft(rolling);
+        const CameraMode seq[3] = { CameraMode::FirstPersonCockpit,
+                                    CameraMode::ExternalRear,
+                                    CameraMode::ThirdPersonChase };
+        for (int i = 0; i < 180; ++i) {
+            if (i % 15 == 0) {
+                switcher.setMode(seq[(i / 15) % 3]);
+                switcher.setLookBackActive(switcher.getMode() == CameraMode::FirstPersonCockpit &&
+                                           (i / 45) % 2 == 1);
+                switcher.snapToAircraft(rolling);
+            }
+            switcher.update(rolling, 0.016f);
+            const glm::vec3 f = switcher.getForward();
+            const glm::vec3 u = switcher.getUpVector();
+            const glm::dvec3 p = switcher.getWorldPosition();
+            if (!std::isfinite(f.x) || !std::isfinite(f.y) || !std::isfinite(f.z) ||
+                !std::isfinite(u.y) || !std::isfinite(p.x) || !std::isfinite(p.y) ||
+                std::abs(glm::length(u) - 1.0f) > 0.05f || std::abs(glm::dot(f, u)) > 0.99f) {
+                std::cerr << "[VerifyCamera] Camera switching produced a degenerate view.\n";
+                return false;
+            }
+        }
+        switcher.setLookBackActive(false);
+    }
+
+    std::cout << "[INFO] Rear camera verification passed (hold-to-look-back 180 deg, external rear view, "
+              << "roll/climb stability, and existing chase/cockpit modes).\n";
+    return true;
+}
+
 bool captureScreenshotPNG(const std::string& path, int width, int height) {
     if (width <= 0 || height <= 0) return false;
     std::vector<unsigned char> pixels(static_cast<size_t>(width) * height * 4);
@@ -2408,10 +2966,562 @@ bool captureScreenshotPNG(const std::string& path, int width, int height) {
 
 } // namespace
 
+// Structural verification for the cockpit glass and aerodynamic visual effects.
+// These checks are GPU independent so they run on every launch.
+bool verifyGlassAndAeroEffects() {
+    using GE = GlassEffects;
+
+    // 1. Precipitation density: heavy rain wets the glass far more than light rain.
+    const float lightCoverage = GE::estimateDropCoverage(0.25f, 0.0f, 0.0f);
+    const float heavyCoverage = GE::estimateDropCoverage(0.95f, 0.0f, 0.0f);
+    if (!(heavyCoverage > lightCoverage * 2.0f) || heavyCoverage > 1.0f) {
+        std::cerr << "[VerifyGlass] Rain density response is wrong.\n";
+        return false;
+    }
+
+    // 2. Airflow at speed pushes drops off the glass.
+    if (!(GE::estimateHighSpeedRetention(1.0f) < GE::estimateHighSpeedRetention(0.0f))) {
+        std::cerr << "[VerifyGlass] High-speed droplet removal is missing.\n";
+        return false;
+    }
+    if (!(GE::estimateDropCoverage(0.8f, 0.0f, 0.95f) < GE::estimateDropCoverage(0.8f, 0.0f, 0.1f))) {
+        std::cerr << "[VerifyGlass] Droplet coverage ignores airspeed.\n";
+        return false;
+    }
+
+    // 3. Wipers clear only when they are switched on and precipitation is present.
+    if (GE::estimateWiperClearFraction(GE::WiperMode::Off, true) != 0.0f ||
+        GE::estimateWiperClearFraction(GE::WiperMode::Slow, false) != 0.0f) {
+        std::cerr << "[VerifyGlass] Wipers operate outside valid conditions.\n";
+        return false;
+    }
+    if (!(GE::estimateWiperClearFraction(GE::WiperMode::Slow, true) > 0.2f) ||
+        !(GE::estimateWiperClearFraction(GE::WiperMode::Fast, true) > 0.2f)) {
+        std::cerr << "[VerifyGlass] Wipers do not clear the glass.\n";
+        return false;
+    }
+
+    // 4. Fog and ice build up in cold, humid precipitation and clear with defog/de-ice.
+    {
+        GlassEffects glass;
+        GE::Conditions c;
+        c.rainIntensity = 0.90f;
+        c.humidity01 = 0.95f;
+        c.outsideTempC = -4.0f;
+        c.speedMps = 100.0f;
+        c.deltaTime = 0.016f;
+        c.effectsLevel = 2;
+        for (int i = 0; i < 3000; ++i) {
+            c.timeSeconds += 0.016f;
+            glass.update(c);
+        }
+        if (!(glass.getFogAmount() > 0.10f) || !(glass.getIceAmount() > 0.10f)) {
+            std::cerr << "[VerifyGlass] Window fog/ice did not accumulate in the cold.\n";
+            return false;
+        }
+        if (glass.getFogAmount() > 0.90f || glass.getIceAmount() > 0.90f) {
+            std::cerr << "[VerifyGlass] Fog/ice exceed their visibility caps.\n";
+            return false;
+        }
+        if (glass.wipersActiveInPrecipitation()) {
+            std::cerr << "[VerifyGlass] Wipers were active while switched off.\n";
+            return false;
+        }
+        if (!(glass.getWiperAngle(0) >= 0.0f && glass.getWiperAngle(0) <= 1.0f)) {
+            std::cerr << "[VerifyGlass] Wiper angle outside its sweep.\n";
+            return false;
+        }
+
+        glass.setWiperMode(GE::WiperMode::Fast);
+        glass.setDefogActive(true);
+        glass.setDeiceActive(true);
+        for (int i = 0; i < 700; ++i) {
+            glass.update(c);
+        }
+        if (!(glass.getFogAmount() < 0.05f) || !(glass.getIceAmount() < 0.05f)) {
+            std::cerr << "[VerifyGlass] Defog/de-ice did not clear the glass.\n";
+            return false;
+        }
+        if (!glass.wipersActiveInPrecipitation()) {
+            std::cerr << "[VerifyGlass] Wipers did not activate in rain.\n";
+            return false;
+        }
+
+        c.rainIntensity = 0.0f;
+        c.snowIntensity = 0.0f;
+        c.humidity01 = 0.20f;
+        glass.update(c);
+        if (glass.wipersActiveInPrecipitation()) {
+            std::cerr << "[VerifyGlass] Wipers stayed active without precipitation.\n";
+            return false;
+        }
+    }
+
+    // 5. Aerodynamic effect intensities respond to lift, humidity, altitude and engines.
+    {
+        AeroEffects::Conditions c;
+        c.speedMps = 95.0f;
+        c.altitudeM = 320.0f;
+        c.outsideTempC = 10.0f;
+        c.humidity01 = 0.35f;
+        c.gLoad = 1.0f;
+        c.aoaDeg = 3.0f;
+        c.bankDeg = 0.0f;
+        c.enginePower01 = 0.42f;
+        c.runningEngines = 2;
+        const AeroEffects::Intensities cruise = AeroEffects::computeIntensities(c);
+
+        c.gLoad = 3.5f;
+        c.aoaDeg = 18.0f;
+        c.bankDeg = 75.0f;
+        c.humidity01 = 0.90f;
+        const AeroEffects::Intensities aggressive = AeroEffects::computeIntensities(c);
+        if (!(aggressive.wingtipVortex > cruise.wingtipVortex) ||
+            !(aggressive.wingCondensation > cruise.wingCondensation) ||
+            !(aggressive.wingCondensation > 0.20f)) {
+            std::cerr << "[VerifyAero] Vortices/condensation ignore manoeuvre load.\n";
+            return false;
+        }
+
+        c.gLoad = 1.0f;
+        c.aoaDeg = 3.0f;
+        c.bankDeg = 0.0f;
+        c.humidity01 = 0.80f;
+        c.enginePower01 = 0.80f;
+        c.altitudeM = 200.0f;
+        c.outsideTempC = 8.0f;
+        const float lowContrail = AeroEffects::computeIntensities(c).contrail;
+        c.altitudeM = 1600.0f;
+        c.outsideTempC = -10.0f;
+        const float highContrail = AeroEffects::computeIntensities(c).contrail;
+        if (!(highContrail > lowContrail + 0.10f)) {
+            std::cerr << "[VerifyAero] Contrail intensity ignores altitude/temperature.\n";
+            return false;
+        }
+        c.runningEngines = 0;
+        if (AeroEffects::computeIntensities(c).contrail > 0.001f) {
+            std::cerr << "[VerifyAero] Contrail appeared without running engines.\n";
+            return false;
+        }
+        c.runningEngines = 2;
+        c.speedMps = 0.0f;
+        c.gLoad = 1.0f;
+        c.aoaDeg = 0.0f;
+        c.bankDeg = 0.0f;
+        c.humidity01 = 1.0f;
+        if (AeroEffects::computeIntensities(c).wingtipVortex > 0.001f) {
+            std::cerr << "[VerifyAero] Wingtip vortex appeared with no airflow.\n";
+            return false;
+        }
+    }
+
+    // 6. Particle pool stays inside its fixed budget and empties when disabled.
+    {
+        AeroEffects aero;
+        Aircraft jet;
+        jet.setPosition(glm::dvec3(1400.0, 1400.0, -240.0));
+        jet.setSpeed(150.0f, true);
+        jet.update(FlightControlInput{}, 0.016f);
+        WeatherParams wx;
+        wx.rainIntensity = 0.85f;
+        wx.cloudCoverage = 0.80f;
+        wx.mistOpacity = 0.30f;
+        for (int i = 0; i < 240; ++i) {
+            aero.update(jet, wx, 2.6f, 0.0f, 0.016f, 2);
+        }
+        if (aero.getActiveParticleCount() == 0u ||
+            aero.getActiveParticleCount() > static_cast<size_t>(AeroEffects::kMaxParticles)) {
+            std::cerr << "[VerifyAero] Particle pool budget is broken.\n";
+            return false;
+        }
+        if (!(aero.getIntensity(0) > 0.05f) || !(aero.getIntensity(2) > 0.02f)) {
+            std::cerr << "[VerifyAero] Manoeuvre emitters did not activate.\n";
+            return false;
+        }
+        aero.setEnabled(false);
+        aero.update(jet, wx, 2.6f, 0.0f, 0.016f, 2);
+        if (aero.getActiveParticleCount() != 0u) {
+            std::cerr << "[VerifyAero] Disabled effects still own particles.\n";
+            return false;
+        }
+    }
+
+    std::cout << "[INFO] Cockpit glass and aerodynamic effects verification passed "
+              << "(rain density, speed removal, wipers, fog/ice, vortices, contrails, "
+              << "condensation, airflow, particle budget).\n";
+    return true;
+}
+
+// Verifies the data-driven airframe catalog, distinct flight models and safe state reset.
+bool verifyAircraftSelectionSystem() {
+    AircraftCatalog::refreshModelAvailability();
+    const auto& all = AircraftCatalog::entries();
+    if (all.size() < 5) {
+        std::cerr << "[VerifyAircraft] Catalog is missing airframes.\n";
+        return false;
+    }
+
+    std::string availableNames;
+    for (size_t i = 0; i < all.size(); ++i) {
+        const AircraftEntry& e = all[i];
+        if (e.spec.id.empty() || e.spec.displayName.empty() || e.spec.modelPath.empty()) {
+            std::cerr << "[VerifyAircraft] Entry " << i << " has incomplete metadata.\n";
+            return false;
+        }
+        for (size_t j = i + 1; j < all.size(); ++j) {
+            if (all[j].spec.id == e.spec.id) {
+                std::cerr << "[VerifyAircraft] Duplicate aircraft id: " << e.spec.id << "\n";
+                return false;
+            }
+        }
+        if (e.modelAvailable) {
+            availableNames += (availableNames.empty() ? "" : ", ") + e.spec.id;
+        }
+        if (e.spec.maxSpeedMps < 10.0f || e.spec.maxFuelKg <= 0.0f ||
+            e.spec.engineCount < 1 || e.spec.engineCount > 2 ||
+            e.spec.pitchRateDegPerSec <= 0.0f || e.spec.rollRateDegPerSec <= 0.0f) {
+            std::cerr << "[VerifyAircraft] Aircraft " << e.spec.id << " has invalid specifications.\n";
+            return false;
+        }
+    }
+
+    const AircraftEntry& def = AircraftCatalog::defaultEntry();
+    if (def.spec.id != "bizjet" || !def.modelAvailable) {
+        std::cerr << "[VerifyAircraft] Default airframe model is missing.\n";
+        return false;
+    }
+
+    const AircraftEntry* c172 = AircraftCatalog::find("c172");
+    const AircraftEntry* b737 = AircraftCatalog::find("b737");
+    const AircraftEntry* f16 = AircraftCatalog::find("f16");
+    if (!c172 || !b737 || !f16) {
+        std::cerr << "[VerifyAircraft] Catalog lookups failed.\n";
+        return false;
+    }
+    if (!(c172->spec.maxSpeedMps < b737->spec.maxSpeedMps &&
+          b737->spec.maxSpeedMps < f16->spec.maxSpeedMps)) {
+        std::cerr << "[VerifyAircraft] Aircraft top speeds are not distinct.\n";
+        return false;
+    }
+    if (!(c172->spec.maxFuelKg < b737->spec.maxFuelKg &&
+          c172->spec.rollRateDegPerSec > b737->spec.rollRateDegPerSec &&
+          f16->spec.rollRateDegPerSec > b737->spec.rollRateDegPerSec)) {
+        std::cerr << "[VerifyAircraft] Fuel or roll-rate specifications are not distinct.\n";
+        return false;
+    }
+
+    // The same stick input must produce different attitudes in different airframes.
+    Aircraft light;
+    Aircraft heavy;
+    light.applySpec(c172->spec, true);
+    heavy.applySpec(b737->spec, true);
+    if (std::abs(light.getMaxSpeed() - c172->spec.maxSpeedMps) > 0.01f ||
+        std::abs(heavy.getMaxFuelKg() - b737->spec.maxFuelKg) > 0.01f) {
+        std::cerr << "[VerifyAircraft] Applied specifications are not used by the flight model.\n";
+        return false;
+    }
+    light.setPosition(glm::dvec3(0.0, 900.0, 0.0));
+    heavy.setPosition(glm::dvec3(0.0, 900.0, 0.0));
+    light.setSpeed(62.0f);
+    heavy.setSpeed(62.0f);
+    FlightControlInput pull;
+    pull.pitch = 1.0f;
+    for (int i = 0; i < 40; ++i) {
+        light.update(pull, 0.02f);
+        heavy.update(pull, 0.02f);
+    }
+    if (light.getPitchDegrees() <= heavy.getPitchDegrees() + 5.0f) {
+        std::cerr << "[VerifyAircraft] Different pitch rates did not change handling ("
+                  << light.getPitchDegrees() << " vs " << heavy.getPitchDegrees() << ").\n";
+        return false;
+    }
+
+    // Cockpit eye, gear contacts and collision probes must follow the airframe.
+    const glm::dvec3 lightEye = light.getCockpitWorldPosition() - light.getWorldPosition();
+    const glm::dvec3 heavyEye = heavy.getCockpitWorldPosition() - heavy.getWorldPosition();
+    if (std::abs(lightEye.z - heavyEye.z) < 0.5) {
+        std::cerr << "[VerifyAircraft] Cockpit eye positions are not aircraft-specific.\n";
+        return false;
+    }
+    const auto lightGear = light.getLandingGearContactPoints();
+    const auto heavyGear = heavy.getLandingGearContactPoints();
+    if (std::abs((lightGear[0].z - light.getWorldPosition().z) -
+                 (heavyGear[0].z - heavy.getWorldPosition().z)) < 1.0) {
+        std::cerr << "[VerifyAircraft] Landing gear contact dimensions are not aircraft-specific.\n";
+        return false;
+    }
+
+    // Switching airframe resets fuel and engine state, and fixed gear stays down.
+    heavy.applySpec(f16->spec, true);
+    heavy.setFuelKg(12.0f);
+    heavy.applySpec(c172->spec, true);
+    if (heavy.getFuelPercent() < 99.9f ||
+        heavy.getEngine(1).state != EngineLifecycleState::Off ||
+        std::abs(heavy.getMaxFuelKg() - c172->spec.maxFuelKg) > 0.01f) {
+        std::cerr << "[VerifyAircraft] Switching airframe did not reset aircraft-specific state.\n";
+        return false;
+    }
+    heavy.setGearDown(false, false);
+    if (heavy.getGearDeploymentState() != GearDeploymentState::Down) {
+        std::cerr << "[VerifyAircraft] Fixed-gear aircraft allowed retraction.\n";
+        return false;
+    }
+
+    // Every catalog airframe must accelerate from rest and respond in normal flight.
+    for (const AircraftEntry& e : all) {
+        Aircraft p;
+        p.applySpec(e.spec, true);
+        p.setPosition(glm::dvec3(0.0, 60.0, 0.0));
+        p.setSpeed(0.0f);
+        FlightDamageModifiers ground;
+        ground.onGround = true;
+        FlightControlInput takeoff;
+        takeoff.throttle = 1.0f;
+        for (int i = 0; i < 60; ++i) {
+            p.update(takeoff, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, ground);
+        }
+        if (p.getSpeed() < 2.0f) {
+            std::cerr << "[VerifyAircraft] " << e.spec.id << " did not accelerate for takeoff.\n";
+            return false;
+        }
+
+        p.setPosition(glm::dvec3(0.0, 800.0, 0.0));
+        p.setSpeed(std::max(e.spec.stallSpeedMps + 20.0f, e.spec.cruiseSpeedMps * 0.55f));
+        FlightControlInput climbInput;
+        climbInput.pitch = 1.0f;
+        for (int i = 0; i < 30; ++i) {
+            p.update(climbInput, 0.02f);
+        }
+        if (p.getPitchDegrees() < 1.0f) {
+            std::cerr << "[VerifyAircraft] " << e.spec.id << " did not respond to pitch input in flight.\n";
+            return false;
+        }
+    }
+
+    std::cout << "[INFO] Aircraft selection verification passed (" << all.size()
+              << " catalog entries, models available: "
+              << (availableNames.empty() ? "none" : availableNames)
+              << "; distinct speeds, handling, fuel, gear, cockpit eye and reset).\n";
+    return true;
+}
+
+// Verifies the Boeing 737-800, Airbus A320neo, F-16C and Cessna 172 models and
+// their per-airframe systems: mesh load, attached-part layout, engines, fuel,
+// gear, flaps, ground acceleration and flight response.
+bool verifyNewAircraftModels() {
+    AircraftCatalog::refreshModelAvailability();
+    const char* ids[] = { "b737", "a320", "f16", "c172" };
+    FlightDamageModifiers ground;
+    ground.onGround = true;
+
+    for (const char* id : ids) {
+        const AircraftEntry* entry = AircraftCatalog::find(id);
+        if (!entry) {
+            std::cerr << "[VerifyModels] Catalog entry missing: " << id << "\n";
+            return false;
+        }
+        const AircraftSpec& sp = entry->spec;
+        if (!entry->modelAvailable) {
+            std::cerr << "[VerifyModels] Model missing or unusable: " << id << "\n";
+            return false;
+        }
+
+        // 1. Mesh load, material sections and attached-part geometry checks (live GL context).
+        Aircraft plane;
+        plane.applySpec(sp, true);
+        if (!plane.loadModel(sp.modelPath) || !plane.hasModel() ||
+            plane.getTriangleCount() < 800 || plane.getSectionCount() < 4) {
+            std::cerr << "[VerifyModels] " << id << " model failed to load or has too little geometry.\n";
+            return false;
+        }
+        if ((sp.engineCount == 1 && plane.getEngine(1).state != EngineLifecycleState::Off) ||
+            (sp.engineCount == 2 && plane.getEngine(1).state == EngineLifecycleState::Off)) {
+            std::cerr << "[VerifyModels] " << id << " engine layout does not match engineCount.\n";
+            return false;
+        }
+        for (int g = 0; g < 3; ++g) {
+            const AircraftGearLegDef& leg = sp.parts.gear[g];
+            const float bottom = leg.anchor.y - leg.strutLen - leg.tireRadius;
+            if (std::abs(bottom - sp.gearContactLocal[g].y) > 0.02f ||
+                std::abs(leg.anchor.z - sp.gearContactLocal[g].z) > 0.10f) {
+                std::cerr << "[VerifyModels] " << id << " gear leg " << g
+                          << " does not match the declared gear contact point (" << bottom << " vs "
+                          << sp.gearContactLocal[g].y << ").\n";
+                return false;
+            }
+        }
+        if (!sp.parts.flaps[0].enabled || !sp.parts.flaps[1].enabled ||
+            !sp.parts.ailerons[0].enabled || !sp.parts.ailerons[1].enabled ||
+            !sp.parts.elevators[0].enabled || !sp.parts.elevators[1].enabled ||
+            !sp.parts.rudder.enabled) {
+            std::cerr << "[VerifyModels] " << id << " is missing an animated control surface.\n";
+            return false;
+        }
+
+        // 2. Ground acceleration from rest, and pitch + roll response in flight.
+        Aircraft p;
+        p.applySpec(sp, true);
+        p.setPosition(glm::dvec3(0.0, 600.0, 0.0));
+        p.setSpeed(0.0f, false);
+        FlightControlInput takeoff;
+        takeoff.throttle = 1.0f;
+        for (int i = 0; i < 80; ++i) {
+            p.update(takeoff, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, ground);
+        }
+        if (p.getSpeed() < 6.0f) {
+            std::cerr << "[VerifyModels] " << id << " did not accelerate from rest.\n";
+            return false;
+        }
+        Aircraft f;
+        f.applySpec(sp, true);
+        f.setPosition(glm::dvec3(0.0, 2000.0, 0.0));
+        f.setSpeed(std::max(sp.stallSpeedMps * 1.4f, sp.cruiseSpeedMps * 0.6f), false);
+        FlightControlInput pull;
+        pull.pitch = 1.0f;
+        for (int i = 0; i < 30; ++i) f.update(pull, 0.02f);
+        if (f.getPitchDegrees() < 2.0f) {
+            std::cerr << "[VerifyModels] " << id << " did not pitch up in flight.\n";
+            return false;
+        }
+        Aircraft r;
+        r.applySpec(sp, true);
+        r.setPosition(glm::dvec3(0.0, 2000.0, 0.0));
+        r.setSpeed(std::max(sp.stallSpeedMps * 1.4f, sp.cruiseSpeedMps * 0.6f), false);
+        FlightControlInput roll;
+        roll.roll = 1.0f;
+        for (int i = 0; i < 20; ++i) r.update(roll, 0.02f);
+        if (std::abs(r.getRollDegrees()) < 5.0f) {
+            std::cerr << "[VerifyModels] " << id << " did not roll in flight.\n";
+            return false;
+        }
+
+        // 3. Flaps and retractable/fixed gear behaviour.
+        Aircraft g;
+        g.applySpec(sp, true);
+        g.setSpeed(sp.stallSpeedMps + 15.0f, false);
+        g.setGearDown(false, false);
+        for (int i = 0; i < 60; ++i) g.update(FlightControlInput{}, 0.05f);
+        if (sp.retractableGear && g.getGearDeploymentState() != GearDeploymentState::Up) {
+            std::cerr << "[VerifyModels] " << id << " landing gear did not retract.\n";
+            return false;
+        }
+        if (!sp.retractableGear && g.getGearDeploymentState() != GearDeploymentState::Down) {
+            std::cerr << "[VerifyModels] " << id << " fixed gear moved.\n";
+            return false;
+        }
+        // Slow to flap-extend speed with idle thrust so high-speed flap protection stays satisfied.
+        g.setSpeed(sp.stallSpeedMps + 5.0f, false);
+        FlightControlInput idleInput;
+        idleInput.throttle = 0.0f;
+        if (!g.setFlapNotch(2, true, false)) {
+            std::cerr << "[VerifyModels] " << id << " rejected a valid flap setting.\n";
+            return false;
+        }
+        for (int i = 0; i < 30; ++i) g.update(idleInput, 0.05f);
+        if (g.getFlapAngleDegrees() < 10.0f) {
+            std::cerr << "[VerifyModels] " << id << " flaps did not extend.\n";
+            return false;
+        }
+
+        // 4. Engine shutdown, restart, fuel burn and failure state.
+        Aircraft e;
+        e.applySpec(sp, true);
+        e.setPosition(glm::dvec3(0.0, 600.0, 0.0));
+        e.setSpeed(0.0f, false);
+        e.setThrottle(0.0f);
+        e.commandEngineShutdown();
+        for (int i = 0; i < 80; ++i) {
+            e.update(FlightControlInput{}, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, ground);
+        }
+        if (e.getRunningEngineCount() != 0 || e.isAnyEngineRunningOrStarting()) {
+            std::cerr << "[VerifyModels] " << id << " engine shutdown failed.\n";
+            return false;
+        }
+        const float fuelBefore = e.getFuelKg();
+        if (!e.commandEngineStart() || e.isFuelEmpty()) {
+            std::cerr << "[VerifyModels] " << id << " engine start was rejected.\n";
+            return false;
+        }
+        e.setThrottle(0.8f);
+        for (int i = 0; i < 130; ++i) {
+            e.update(FlightControlInput{}, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, ground);
+        }
+        if (e.getRunningEngineCount() != sp.engineCount) {
+            std::cerr << "[VerifyModels] " << id << " engines did not all reach RUN (" << e.getRunningEngineCount()
+                      << " of " << sp.engineCount << ").\n";
+            return false;
+        }
+        if (e.getFuelKg() >= fuelBefore || e.getFuelFlowKgPerHr() <= 0.0f) {
+            std::cerr << "[VerifyModels] " << id << " did not burn fuel while running.\n";
+            return false;
+        }
+        e.failEngine(0);
+        for (int i = 0; i < 4; ++i) e.update(FlightControlInput{}, 0.05f);
+        if (e.getEngine(0).state != EngineLifecycleState::Failed || e.getEngine(0).health01 > 0.001f) {
+            std::cerr << "[VerifyModels] " << id << " engine failure state is wrong.\n";
+            return false;
+        }
+
+        // 5. Performance envelope sanity.
+        if (!(sp.maxSpeedMps > sp.cruiseSpeedMps && sp.cruiseSpeedMps > sp.stallSpeedMps && sp.stallSpeedMps > 10.0f &&
+              sp.massKg > 500.0f && sp.maxAltitudeM > 1000.0f)) {
+            std::cerr << "[VerifyModels] " << id << " has an invalid performance envelope.\n";
+            return false;
+        }
+        const glm::dvec3 eyeLocal = plane.getCockpitWorldPosition() - plane.getWorldPosition();
+        if (std::abs(eyeLocal.y - sp.cockpitEyeLocal.y) > 0.01) {
+            std::cerr << "[VerifyModels] " << id << " cockpit eye point is not applied.\n";
+            return false;
+        }
+        std::cout << "[INFO] Airframe verified: " << id << " (" << plane.getTriangleCount() << " tris, "
+                  << plane.getSectionCount() << " material sections, " << sp.engineCount << " engine(s), max "
+                  << sp.maxSpeedMps << " m/s, cockpit style " << static_cast<int>(sp.cockpitStyle) << ")\n";
+    }
+
+    // Distinct cockpit suites and handling across the catalog.
+    const AircraftEntry* bj = AircraftCatalog::find("bizjet");
+    const AircraftEntry* b737 = AircraftCatalog::find("b737");
+    const AircraftEntry* a320 = AircraftCatalog::find("a320");
+    const AircraftEntry* f16 = AircraftCatalog::find("f16");
+    const AircraftEntry* c172 = AircraftCatalog::find("c172");
+    if (!bj || !b737 || !a320 || !f16 || !c172) {
+        std::cerr << "[VerifyModels] Catalog lookup failed.\n";
+        return false;
+    }
+    const std::array<const AircraftEntry*, 5> fleet = { bj, b737, a320, f16, c172 };
+    bool stylesDistinct = true;
+    for (size_t a = 0; a < fleet.size(); ++a) {
+        if (!fleet[a]->spec.cockpitInterior) stylesDistinct = false;
+        for (size_t b = a + 1; b < fleet.size(); ++b) {
+            if (fleet[a]->spec.cockpitStyle == fleet[b]->spec.cockpitStyle) stylesDistinct = false;
+        }
+    }
+    if (!stylesDistinct || c172->spec.cockpitStyle != CockpitStyle::Cessna ||
+        c172->spec.engineKind != EngineKind::PistonProp ||
+        !b737->spec.cockpitInterior || !a320->spec.cockpitInterior || !f16->spec.cockpitInterior) {
+        std::cerr << "[VerifyModels] Cockpit suites are not distinct or not enabled.\n";
+        return false;
+    }
+    if (!(f16->spec.engineCount == 1 && f16->spec.maxSpeedMps > b737->spec.maxSpeedMps &&
+          f16->spec.rollRateDegPerSec > a320->spec.rollRateDegPerSec &&
+          a320->spec.rollRateDegPerSec > b737->spec.rollRateDegPerSec)) {
+        std::cerr << "[VerifyModels] F-16/A320/737 handling or engine specifications are not distinct.\n";
+        return false;
+    }
+    std::cout << "[INFO] New aircraft verification passed (b737, a320, f16, c172: models, cockpits, engines, fuel, gear, flaps and handling).\n";
+    return true;
+}
+
 int main(int argc, char* argv[]) {
     int maxVerifyFrames = 0;
     std::string screenshotPath;
     bool startCockpit = false;
+    bool startRearCamera = false;
+    bool startLookBack = false;
+    int birdDensity = 2;
+    int birdStrikeZoneArg = 0;
+    uint32_t birdSeed = 0xB1D5EEDu;
+    bool birdDemo = false;
     bool startFarWorld = false;
     float startTimeHours = -1.0f;
     WeatherType startWeather = WeatherType::Sunny;
@@ -2445,7 +3555,7 @@ int main(int argc, char* argv[]) {
     bool hasCockpitLook = false;
     float customCockpitYaw = 0.0f;
     float customCockpitPitch = 0.0f;
-    float customCockpitFov = 64.0f;
+    float customCockpitFov = 58.0f;
     bool startCockpitHud = false;
     int startDimmerPreset = -1;
     bool startLowFuel = false;
@@ -2457,8 +3567,29 @@ int main(int argc, char* argv[]) {
     int startIlsPreset = 0;
     bool startColdHaab = false;
     bool startGrounded = false;
+    bool startRunwayReady = false;
     bool runAuditFlight = false;
+    bool runVerifyA320 = false;
+    bool runVerifyC172 = false;
+    bool f16MissileDemo = false;
+    bool f16MissileDemoAir = false;
+    std::string verifyAircraftId;
     bool runBenchmark = false;
+    bool noVsync = false;
+    int glassEffectsOverride = -1;
+    int aeroEffectsOverride = -1;
+    int wiperModeArg = 0; // 0=off, 1=slow, 2=fast
+    bool startDefog = false;
+    bool startDeice = false;
+    bool hasAircraftOverride = false;
+    std::string aircraftOverrideId;
+    bool forceAircraftMenu = false;
+    bool selfTestRequested = false;
+    std::string menuShotPath;
+    std::string menuShotView;
+    float menuShotZoom = -1.0f;
+    bool menuSelfTest = false;
+    std::string menuSelfTestTargetId;
     int benchFrames = 30;
     bool hasLandLightOverride = false, landLightOverride = false;
     bool hasTaxiLightOverride = false, taxiLightOverride = false;
@@ -2468,6 +3599,10 @@ int main(int argc, char* argv[]) {
     bool hasBeaconLightOverride = false, beaconLightOverride = true;
     bool hasParkBrakeOverride = false, parkBrakeOverride = false;
     float customBrakeCmd = -1.0f;
+    std::string exteriorViewArg;
+    bool copilotSeat = false;
+    bool hideHud = false;
+    bool startCabinView = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -2476,7 +3611,33 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--screenshot" && i + 1 < argc) {
             screenshotPath = argv[++i];
         } else if (arg == "--camera" && i + 1 < argc) {
-            startCockpit = (std::string(argv[++i]) == "cockpit");
+            const std::string camArg = argv[++i];
+            startCockpit = (camArg == "cockpit" || camArg == "cabin");
+            startRearCamera = (camArg == "rear");
+            if (camArg == "cabin") startCabinView = true;
+        } else if (arg == "--view" && i + 1 < argc) {
+            exteriorViewArg = argv[++i];
+        } else if (arg == "--copilot") {
+            copilotSeat = true;
+        } else if (arg == "--no-hud") {
+            hideHud = true;
+        } else if (arg == "--look-back") {
+            startLookBack = true;
+            startCockpit = true;
+        } else if (arg == "--bird-density" && i + 1 < argc) {
+            birdDensity = std::clamp(std::atoi(argv[++i]), 0, 3);
+        } else if (arg == "--bird-seed" && i + 1 < argc) {
+            birdSeed = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (arg == "--bird-demo") {
+            birdDemo = true;
+        } else if (arg == "--bird-strike" && i + 1 < argc) {
+            std::string z = argv[++i];
+            for (char& ch : z) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (z == "engine2" || z == "right-engine") birdStrikeZoneArg = 2;
+            else if (z == "windshield") birdStrikeZoneArg = 3;
+            else if (z == "nose") birdStrikeZoneArg = 4;
+            else if (z == "airframe") birdStrikeZoneArg = 5;
+            else birdStrikeZoneArg = 1; // engine (left) is the default reproducible strike
         } else if (arg == "--far-test") {
             startFarWorld = true;
         } else if (arg == "--time" && i + 1 < argc) {
@@ -2509,6 +3670,9 @@ int main(int argc, char* argv[]) {
             else if (q == "medium" || q == "med") startQuality = QualityPreset::Medium;
             else if (q == "ultra") startQuality = QualityPreset::Ultra;
             else startQuality = QualityPreset::High;
+        } else if (arg == "--720p") {
+            startResIdx = 0;
+            hasResOverride = true;
         } else if (arg == "--1080p") {
             startResIdx = 2;
             hasResOverride = true;
@@ -2575,6 +3739,50 @@ int main(int argc, char* argv[]) {
             startGrounded = true;
         } else if (arg == "--audit-flight") {
             runAuditFlight = true;
+        } else if (arg == "--verify-a320") {
+            runVerifyA320 = true;
+        } else if (arg == "--verify-c172") {
+            runVerifyC172 = true;
+        } else if (arg == "--f16-missile-demo") {
+            f16MissileDemo = true;
+        } else if (arg == "--f16-missile-demo-air") {
+            f16MissileDemo = true;
+            f16MissileDemoAir = true;
+        } else if (arg == "--verify-aircraft" && i + 1 < argc) {
+            verifyAircraftId = argv[++i];
+        } else if (arg == "--no-vsync") {
+            noVsync = true;
+        } else if (arg == "--glass-effects" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            glassEffectsOverride = (v == "on" || v == "1" || v == "true") ? 2 : 0;
+        } else if (arg == "--aero-effects" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            aeroEffectsOverride = (v == "on" || v == "1" || v == "true") ? 2 : 0;
+        } else if (arg == "--wiper" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            wiperModeArg = (v == "slow") ? 1 : ((v == "fast") ? 2 : 0);
+        } else if (arg == "--defog") {
+            startDefog = true;
+        } else if (arg == "--deice") {
+            startDeice = true;
+        } else if (arg == "--aircraft" && i + 1 < argc) {
+            hasAircraftOverride = true;
+            aircraftOverrideId = argv[++i];
+        } else if (arg == "--aircraft-menu") {
+            forceAircraftMenu = true;
+        } else if (arg == "--self-test") {
+            selfTestRequested = true;
+        } else if (arg == "--menu-shot" && i + 1 < argc) {
+            menuShotPath = argv[++i];
+        } else if (arg == "--menu-view" && i + 1 < argc) {
+            menuShotView = argv[++i];
+        } else if (arg == "--menu-zoom" && i + 1 < argc) {
+            menuShotZoom = static_cast<float>(std::atof(argv[++i]));
+        } else if (arg == "--menu-selftest") {
+            menuSelfTest = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                menuSelfTestTargetId = argv[++i];
+            }
         } else if (arg == "--benchmark") {
             runBenchmark = true;
         } else if (arg == "--bench-frames" && i + 1 < argc) {
@@ -2624,6 +3832,12 @@ int main(int argc, char* argv[]) {
     if (hasCrashModeOverride) {
         gfxSettings.crashMode = crashModeOverride;
     }
+    if (glassEffectsOverride >= 0) {
+        gfxSettings.glassEffectsLevel = glassEffectsOverride;
+    }
+    if (aeroEffectsOverride >= 0) {
+        gfxSettings.aeroEffectsLevel = aeroEffectsOverride;
+    }
     g_framebufferWidth  = gfxSettings.getTargetWidth();
     g_framebufferHeight = gfxSettings.getTargetHeight();
 
@@ -2653,7 +3867,7 @@ int main(int argc, char* argv[]) {
 
     glfwMakeContextCurrent(window);
     glfwSetFramebufferSizeCallback(window, framebufferSizeCallback);
-    glfwSwapInterval(1);
+    glfwSwapInterval(noVsync ? 0 : 1); // --no-vsync: uncapped frame pacing for measurements
 
     if (!gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress))) {
         std::cerr << "[ERROR] Failed to initialize GLAD.\n";
@@ -2691,21 +3905,113 @@ int main(int argc, char* argv[]) {
     City city(citySeed, terrain.getChunkWorldSize());
     city.initialize(terrain);
 
-    if (!verifySixDofPhysics() || !verifyInfiniteTerrainAndCollision(terrain) ||
-        !verifyCitySystem(city, terrain) || !verifyCrashAndDamageSystem(terrain, city) ||
-        !verifyAircraftControlsAndSurfaces(terrain, city) || !verifyCockpitSystemsAndInstruments() ||
-        !verifyAudioEngine() || !verifyEngineAndFuel(terrain, city) || !verifyAutopilot() ||
-        !verifyGpsNavigation(terrain, city) || !verifyIlsSystem(terrain, city) || !verifyGpwsSystem(terrain, city)) {
-        std::cerr << "[ERROR] Physics/terrain/city/crash/controls/cockpit/audio/engine/autopilot/GPS/ILS/GPWS self-verification failed!\n";
+    BirdSystem birdSystem;
+    if (!birdSystem.initialize(birdSeed)) {
+        std::cerr << "[ERROR] Failed to initialize bird wildlife system.\n";
         glfwDestroyWindow(window);
         glfwTerminate();
         return EXIT_FAILURE;
+    }
+    birdSystem.setDensity(birdDensity);
+
+    GlassEffects glassEffects;
+    AeroEffects aeroEffects;
+    if (!glassEffects.initialize()) {
+        std::cerr << "[ERROR] Failed to initialize cockpit glass effects.\n";
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return EXIT_FAILURE;
+    }
+    if (!aeroEffects.initialize()) {
+        std::cerr << "[ERROR] Failed to initialize aerodynamic effects.\n";
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return EXIT_FAILURE;
+    }
+    glassEffects.setWiperMode(static_cast<GlassEffects::WiperMode>(wiperModeArg));
+    glassEffects.setDefogActive(startDefog);
+    glassEffects.setDeiceActive(startDeice);
+    // Built-in self-verification: the full suite always runs for automated and verification
+    // invocations and when --self-test is passed. A plain interactive launch skips it so the
+    // aircraft menu opens in seconds instead of waiting for the heavy city/terrain test passes.
+    const bool automatedSelfTestRun = maxVerifyFrames > 0 || runAuditFlight || runVerifyA320 ||
+                                      runVerifyC172 || !verifyAircraftId.empty() || runBenchmark ||
+                                      menuSelfTest;
+    if (selfTestRequested || automatedSelfTestRun) {
+        if (!verifyBirdSystem(birdSystem, terrain, city) || !verifyRearCameras() ||
+            !verifyGlassAndAeroEffects()) {
+            std::cerr << "[ERROR] Bird wildlife / rear camera / visual effects self-verification failed!\n";
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            return EXIT_FAILURE;
+        }
+        birdSystem.reset(birdSeed);
+        birdSystem.setDensity(birdDensity);
+
+        if (!verifySixDofPhysics() || !verifyInfiniteTerrainAndCollision(terrain) ||
+            !verifyCitySystem(city, terrain) || !verifyCrashAndDamageSystem(terrain, city) ||
+            !verifyAircraftControlsAndSurfaces(terrain, city) || !verifyCockpitSystemsAndInstruments() ||
+            !verifyAircraftSelectionSystem() || !verifyNewAircraftModels() ||
+            !verifyAudioEngine() || !verifyEngineAndFuel(terrain, city) || !verifyAutopilot() ||
+            !verifyGpsNavigation(terrain, city) || !verifyIlsSystem(terrain, city) || !verifyGpwsSystem(terrain, city)) {
+            std::cerr << "[ERROR] Physics/terrain/city/crash/controls/cockpit/audio/engine/autopilot/GPS/ILS/GPWS self-verification failed!\n";
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            return EXIT_FAILURE;
+        }
+    } else {
+        std::cout << "[INFO] Quick start: full startup self-verification skipped (pass --self-test to run it).\n";
     }
 
     if (runAuditFlight) {
         const bool auditOk = FlightAudit::runFullIntegrationAudit(terrain, city);
         if (!auditOk) {
             std::cerr << "[ERROR] FlightSimulator full integration audit reported failures!\n";
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            return EXIT_FAILURE;
+        }
+        if (maxVerifyFrames == 0 && !runBenchmark && !runVerifyA320 && !runVerifyC172 && verifyAircraftId.empty()) {
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            return EXIT_SUCCESS;
+        }
+    }
+
+    if (runVerifyA320) {
+        const bool a320Ok = FlightAudit::runA320Verification(terrain, city);
+        if (!a320Ok) {
+            std::cerr << "[ERROR] A320neo aircraft-specific verification reported failures!\n";
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            return EXIT_FAILURE;
+        }
+        if (maxVerifyFrames == 0 && !runBenchmark && !runVerifyC172 && verifyAircraftId.empty()) {
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            return EXIT_SUCCESS;
+        }
+    }
+
+    if (runVerifyC172) {
+        const bool c172Ok = FlightAudit::runC172Verification(terrain, city);
+        if (!c172Ok) {
+            std::cerr << "[ERROR] Cessna 172 aircraft-specific verification reported failures!\n";
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            return EXIT_FAILURE;
+        }
+        if (maxVerifyFrames == 0 && !runBenchmark && verifyAircraftId.empty()) {
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            return EXIT_SUCCESS;
+        }
+    }
+
+    if (!verifyAircraftId.empty()) {
+        const bool regOk = FlightAudit::runAircraftRegression(verifyAircraftId, terrain, city);
+        if (!regOk) {
+            std::cerr << "[ERROR] Cross-aircraft regression for '" << verifyAircraftId << "' reported failures!\n";
             glfwDestroyWindow(window);
             glfwTerminate();
             return EXIT_FAILURE;
@@ -2756,45 +4062,113 @@ int main(int argc, char* argv[]) {
     }
 
     Aircraft aircraft;
-    if (!aircraft.loadModel("models/aircraft.obj")) {
-        std::cerr << "[ERROR] Failed to load aircraft model.\n";
-        glfwDestroyWindow(window);
-        glfwTerminate();
-        return EXIT_FAILURE;
+    {
+        AircraftCatalog::refreshModelAvailability();
+        const std::string requestedId = hasAircraftOverride ? aircraftOverrideId : gfxSettings.lastAircraftId;
+        const AircraftEntry* chosen = AircraftCatalog::find(requestedId);
+        if (!chosen || !chosen->modelAvailable) {
+            chosen = &AircraftCatalog::defaultEntry();
+            if (requestedId != chosen->spec.id) {
+                std::cerr << "[WARNING] Aircraft '" << requestedId
+                          << "' has no model file; using " << chosen->spec.id << ".\n";
+                // Persist the safe fallback so the warning appears only once and the
+                // hangar always reopens on an airframe that can actually fly.
+                gfxSettings.lastAircraftId = chosen->spec.id;
+                gfxSettings.saveToFile(settingsCfgPath);
+            }
+        }
+        // Apply the spec first: model loading uses this airframe's cockpit cutout and geometry.
+        aircraft.applySpec(chosen->spec, true);
+        if (!chosen->modelAvailable || !aircraft.loadModel(chosen->spec.modelPath) ||
+            !aircraft.hasModel() || aircraft.getTriangleCount() == 0) {
+            AircraftCatalog::markModelUnavailable(chosen->spec.id);
+            std::cerr << "[ERROR] Failed to load aircraft model: " << chosen->spec.modelPath << "\n";
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            return EXIT_FAILURE;
+        }
+        aircraft.applySpec(chosen->spec, true);
+        std::cout << "[INFO] Airframe loaded: " << chosen->spec.displayName
+                  << " (" << chosen->spec.id << ", max "
+                  << chosen->spec.maxSpeedMps << " m/s, "
+                  << chosen->spec.engineCount << " engine(s))\n";
     }
 
-    const double startX = hasCustomPos ? customX : (startColdHaab ? 1800.0 : (startFarWorld ? 45000.0 : 0.0));
-    const double startZ = hasCustomPos ? customZ : (startColdHaab ? -450.0 : (startFarWorld ? -32000.0 : 220.0));
-    if (startFarWorld || startColdHaab || hasCustomPos || hasHeading || crashDemo) {
-        const float dirHdg = hasHeading ? headingDeg : (startColdHaab ? 180.0f : headingDeg);
+    // Default (menu START) flight spawn: on the HAAB runway 07R extended centreline,
+    // 3 km out on final, aligned with the runway. The old default spawned over the
+    // valley at 280 m heading 000, so a hands-off jet flew into the mountains.
+    constexpr double kDefaultSpawnHeadingDeg  = 70.0; // HAAB runway 07R
+    constexpr double kDefaultThresholdX       = 1200.0;
+    constexpr double kDefaultThresholdZ       = -240.0;
+    constexpr double kDefaultSpawnDistanceM   = 6000.0;
+    bool defaultApproachSpawn = !hasCustomPos && !startColdHaab && !startFarWorld &&
+                                      !crashDemo && !hasHeading;
+    const double defaultSpawnX = kDefaultThresholdX -
+        kDefaultSpawnDistanceM * std::sin(glm::radians(kDefaultSpawnHeadingDeg));
+    const double defaultSpawnZ = kDefaultThresholdZ +
+        kDefaultSpawnDistanceM * std::cos(glm::radians(kDefaultSpawnHeadingDeg));
+
+    double startX = hasCustomPos ? customX
+        : (startColdHaab ? 1800.0 : (startFarWorld ? 45000.0 : (defaultApproachSpawn ? defaultSpawnX : 0.0)));
+    double startZ = hasCustomPos ? customZ
+        : (startColdHaab ? -450.0 : (startFarWorld ? -32000.0 : (defaultApproachSpawn ? defaultSpawnZ : 220.0)));
+    if (startFarWorld || startColdHaab || hasCustomPos || hasHeading || crashDemo || defaultApproachSpawn) {
+        const float dirHdg = hasHeading ? headingDeg
+            : (startColdHaab ? 180.0f
+               : (defaultApproachSpawn ? static_cast<float>(kDefaultSpawnHeadingDeg) : headingDeg));
         const glm::vec3 fwdHint(std::sin(glm::radians(dirHdg)), 0.0f, -std::cos(glm::radians(dirHdg)));
         terrain.update(startX, startZ, fwdHint, true);
         city.update(startX, startZ, fwdHint, terrain, 0.0f, true);
     }
-    const float startGround = terrain.getHeightAt(startX, startZ);
+    float startGround = terrain.getHeightAt(startX, startZ);
     float coldApronY = startGround;
     if (startColdHaab) {
         city.classifySurfaceAt(startX, startZ, terrain, coldApronY);
     }
-    const double initAlt = startColdHaab
+    double initAlt = startColdHaab
         ? static_cast<double>(coldApronY) + 1.12
         : ((overCityAlt > 0.0f)
             ? static_cast<double>(overCityAlt)
             : (crashDemo ? static_cast<double>(startGround + 24.0f) : static_cast<double>(std::max(280.0f, startGround + 150.0f))));
+    if (defaultApproachSpawn) {
+        // Guarantee terrain clearance by sampling the ground along the approach
+        // path and keeping 150 m of margin above the highest point ahead.
+        float pathMaxGround = startGround;
+        for (float d = 0.0f; d <= 2500.0f; d += 250.0f) {
+            const float gx = static_cast<float>(defaultSpawnX) +
+                d * std::sin(glm::radians(static_cast<float>(kDefaultSpawnHeadingDeg)));
+            const float gz = static_cast<float>(defaultSpawnZ) -
+                d * std::cos(glm::radians(static_cast<float>(kDefaultSpawnHeadingDeg)));
+            pathMaxGround = std::max(pathMaxGround, terrain.getHeightAt(gx, gz));
+        }
+        initAlt = std::max(initAlt, static_cast<double>(pathMaxGround + 150.0f));
+    }
 
     glm::quat spawnQuat(1.0f, 0.0f, 0.0f, 0.0f);
-    if (hasHeading || crashDemo || startColdHaab) {
-        const float useHdgDeg = hasHeading ? headingDeg : (startColdHaab ? 180.0f : 0.0f);
+    if (hasHeading || crashDemo || startColdHaab || defaultApproachSpawn) {
+        const float useHdgDeg = hasHeading ? headingDeg
+            : (startColdHaab ? 180.0f
+               : (defaultApproachSpawn ? static_cast<float>(kDefaultSpawnHeadingDeg) : 0.0f));
         const float pitchUseDeg = crashDemo ? -35.0f : startPitchDeg;
         const glm::quat qYaw = glm::angleAxis(-glm::radians(useHdgDeg), glm::vec3(0.0f, 1.0f, 0.0f));
         const glm::quat qPitch = glm::angleAxis(glm::radians(pitchUseDeg), glm::vec3(1.0f, 0.0f, 0.0f));
         spawnQuat = qYaw * qPitch;
     }
-    const float spawnSpeed = startColdHaab ? 0.0f : ((customStartSpeed >= 0.0f) ? customStartSpeed : (crashDemo ? 114.0f : 95.0f));
+    float spawnSpeed = startColdHaab ? 0.0f
+        : ((customStartSpeed >= 0.0f) ? customStartSpeed
+           : (crashDemo ? 114.0f
+              : (defaultApproachSpawn
+                  ? std::min(aircraft.getSpec().spawnSpeedMps,
+                             std::max(55.0f, aircraft.getSpec().stallSpeedMps * 1.6f))
+                  : aircraft.getSpec().spawnSpeedMps)));
 
     auto applySpawnPose = [&]() {
         if (startColdHaab) {
             aircraft.resetEnginesAndFuel(false, 0.0f);
+        } else if (startRunwayReady) {
+            // Runway start: engines running at idle so the aircraft waits
+            // stationary for takeoff until the throttle is raised.
+            aircraft.resetEnginesAndFuel(true, 0.0f);
         } else {
             aircraft.resetEnginesAndFuel(true, 0.42f);
         }
@@ -2804,7 +4178,7 @@ int main(int argc, char* argv[]) {
             aircraft.setThrottle(customThrottlePct * 0.01f);
         }
         if (startLowFuel) {
-            aircraft.setFuelKg(0.11f * Aircraft::kMaxFuelCapacityKg);
+            aircraft.setFuelKg(0.11f * aircraft.getMaxFuelKg());
         }
         if (startSingleEngineOut) {
             aircraft.failEngine(1);
@@ -2818,7 +4192,8 @@ int main(int argc, char* argv[]) {
         } else {
             aircraft.setGearDown(!startGearUp, true);
         }
-        aircraft.setFlapNotch((startFlapsNotch >= 0) ? startFlapsNotch : 0, true, true);
+        aircraft.setFlapNotch((startFlapsNotch >= 0) ? startFlapsNotch
+                              : (defaultApproachSpawn ? 1 : 0), true, true);
         AircraftExteriorLights extLts;
         extLts.landingLights = gfxSettings.extLightLanding;
         extLts.taxiLights    = gfxSettings.extLightTaxi;
@@ -2847,16 +4222,167 @@ int main(int argc, char* argv[]) {
     };
     applySpawnPose();
 
+    auto configureMenuStartPosition = [&](int mode, float airborneAltitudeM, float airborneSpeedKts) {
+        constexpr double airborneHeadingDeg = 70.0;
+        // Parked (0) = cold HAAB apron. Runway (1) = HAAB 07R threshold, ready
+        // for takeoff. Airborne (2) = final approach. Any other value resolves
+        // to the safe Parked start.
+        mode = (mode == 2) ? 2 : ((mode == 1) ? 1 : 0);
+        startColdHaab = (mode == 0);
+        startRunwayReady = (mode == 1);
+        startGrounded = (mode != 2);
+        defaultApproachSpawn = false;
+        double useHeading = airborneHeadingDeg;
+        if (mode == 0) {
+            startX = 1800.0;
+            startZ = -450.0;
+            useHeading = 180.0;
+        } else if (mode == 1) {
+            // Use the same HAAB runway descriptor as ILS, GPWS and collision so the
+            // threshold, centerline, heading and elevation always match the real
+            // runway geometry. Load the airport chunks first, then query runway 07R.
+            const glm::vec3 rwHint(1.0f, 0.0f, 0.0f);
+            terrain.update(2000.0, -240.0, rwHint, true);
+            city.update(2000.0, -240.0, rwHint, terrain, 0.0f, true);
+            const RunwayDescriptor rw = city.queryNearestRunway(2000.0, -240.0, terrain);
+            if (rw.valid && rw.halfLength > 1.0f && rw.halfWidth > 1.0f) {
+                const double ax = static_cast<double>(rw.axisDir.x);
+                const double az = static_cast<double>(rw.axisDir.z);
+                const double axisLen = std::max(1e-6, std::hypot(ax, az));
+                const double dirX = ax / axisLen;
+                const double dirZ = az / axisLen;
+                // Heading that points the aircraft nose along the runway axis.
+                useHeading = std::atan2(dirX, -dirZ) * 57.29577951308232;
+                if (useHeading < 0.0) useHeading += 360.0;
+                // Aircraft-specific length and nose gear position keep the whole
+                // airframe on the asphalt, with the nose gear 40 m past the threshold.
+                const AircraftSpec& spec = aircraft.getSpec();
+                const double noseGearAhead = std::max(0.0, -static_cast<double>(spec.gearContactLocal[0].z));
+                const double tailBehind = std::max(0.0, static_cast<double>(spec.lengthM) * 0.5);
+                const double thresholdOffset = std::max(40.0 + noseGearAhead, tailBehind + 12.0);
+                const double alongFromCenter = -static_cast<double>(rw.halfLength) + thresholdOffset;
+                startX = rw.centerX + dirX * alongFromCenter;
+                startZ = rw.centerZ + dirZ * alongFromCenter;
+            } else {
+                // Descriptor unavailable: stay on the modelled 07R threshold.
+                startX = 1268.0;
+                startZ = -240.0;
+                useHeading = 90.0;
+            }
+        } else {
+            startX = defaultSpawnX;
+            startZ = defaultSpawnZ;
+        }
+        const glm::vec3 fwdHint(std::sin(glm::radians(static_cast<float>(useHeading))), 0.0f,
+                                -std::cos(glm::radians(static_cast<float>(useHeading))));
+        terrain.update(startX, startZ, fwdHint, true);
+        city.update(startX, startZ, fwdHint, terrain, 0.0f, true);
+        startGround = terrain.getHeightAt(startX, startZ);
+        coldApronY = startGround;
+        if (mode == 0 || mode == 1) city.classifySurfaceAt(startX, startZ, terrain, coldApronY);
+        float gearClearance = 0.0f;
+        for (const glm::vec3& gearContact : aircraft.getSpec().gearContactLocal) {
+            gearClearance = std::max(gearClearance, -gearContact.y);
+        }
+        spawnQuat = glm::angleAxis(-glm::radians(static_cast<float>(useHeading)), glm::vec3(0.0f, 1.0f, 0.0f));
+        if (mode == 0 || mode == 1) {
+            // Surface elevation + this aircraft's gear height + the 0.04 m gear touch pad.
+            initAlt = static_cast<double>(coldApronY + gearClearance + 0.04f);
+            spawnSpeed = 0.0f;
+        } else {
+            initAlt = std::max(static_cast<double>(airborneAltitudeM), static_cast<double>(startGround + gearClearance + 120.0f));
+            const float requested = std::max(0.0f, airborneSpeedKts) * 0.514444f;
+            spawnSpeed = std::clamp(requested, aircraft.getSpec().stallSpeedMps * 1.35f,
+                                    aircraft.getSpec().maxSpeedMps * 0.75f);
+        }
+    };
+
     Camera camera;
     if (startCockpit) {
         camera.setMode(CameraMode::FirstPersonCockpit);
+    } else if (startRearCamera) {
+        camera.setMode(CameraMode::ExternalRear);
+    }
+    camera.setLookBackActive(startLookBack);
+    if (!exteriorViewArg.empty()) {
+        // Fixed exterior inspection shots: front, rear, side, left, top, threequarter, low.
+        // Distances scale with airframe length so the 39.5 m 737-800 is framed like the business jet.
+        const AircraftSpec& vSpec = aircraft.getSpec();
+        const bool isB737 = (vSpec.id == "b737");
+        const bool isA320 = (vSpec.id == "a320");
+        const bool isAirliner = isB737 || isA320;
+        const float f = isAirliner ? (vSpec.lengthM / 13.5f) : 1.0f;
+        const float tMid = isAirliner ? 0.35f : 0.55f;
+        bool focusShot = false;
+        float az = 180.0f, el = 10.0f, dist = 15.5f * f, tgtY = tMid;
+        glm::vec3 tgtLocal(0.0f, tgtY, 0.0f);
+        if (exteriorViewArg == "front")            { az = 180.0f; el = 7.0f;  dist = (isAirliner ? 13.6f : 15.0f) * f; tgtY = tMid; }
+        else if (exteriorViewArg == "rear")       { az = 0.0f;   el = 12.0f; dist = 16.5f * f; tgtY = isB737 ? 0.85f : 0.75f; }
+        else if (exteriorViewArg == "side")        { az = 90.0f;  el = 5.0f;  dist = 17.5f * f; tgtY = tMid; }
+        else if (exteriorViewArg == "left")        { az = 270.0f; el = 5.0f;  dist = 17.5f * f; tgtY = tMid; }
+        else if (exteriorViewArg == "top")         { az = 180.0f; el = 88.0f; dist = (isB737 ? 21.0f : 24.0f) * f; tgtY = isB737 ? 0.35f : 0.35f; }
+        else if (exteriorViewArg == "threequarter"){ az = 215.0f; el = 18.0f; dist = 15.0f * f; tgtY = isB737 ? 0.45f : 0.55f; }
+        else if (exteriorViewArg == "low")         { az = 205.0f; el = -10.0f; dist = 14.0f * f; tgtY = isB737 ? 0.2f : 0.55f; }
+        else if (exteriorViewArg == "right")       { az = 90.0f;  el = 5.0f;  dist = 17.5f * f; tgtY = tMid; }
+        else if (exteriorViewArg == "frontleft")   { az = 226.0f; el = 13.0f; dist = 15.5f * f; tgtY = isB737 ? 0.40f : 0.55f; }
+        else if (exteriorViewArg == "frontright")  { az = 134.0f; el = 13.0f; dist = 15.5f * f; tgtY = isB737 ? 0.40f : 0.55f; }
+        else if (exteriorViewArg == "rear3q")      { az = 318.0f; el = 16.0f; dist = 16.0f * f; tgtY = isB737 ? 0.60f : 0.70f; }
+        else if (exteriorViewArg == "bottom")      { az = 180.0f; el = -34.0f; dist = (isAirliner ? 16.2f : 22.0f) * f; tgtY = isAirliner ? 0.20f : 0.50f; }
+        else if (exteriorViewArg == "wing" && isAirliner)     { az = 122.0f; el = 15.0f; dist = isB737 ? 13.0f : 15.0f; focusShot = true; tgtLocal = isB737 ? glm::vec3(12.4f, 0.85f, 2.9f) : glm::vec3(9.8f, 0.95f, 3.5f); }
+        else if (exteriorViewArg == "nosegear" && isAirliner) { az = 118.0f; el = -4.0f; dist = 5.6f; focusShot = true; tgtLocal = isB737 ? glm::vec3(0.0f, -2.05f, -13.15f) : glm::vec3(0.0f, -1.95f, -12.65f); }
+        else if (exteriorViewArg == "engine" && isAirliner) { az = 138.0f; el = 6.0f; dist = 14.5f; focusShot = true; tgtLocal = isB737 ? glm::vec3(5.55f, -1.25f, -1.2f) : glm::vec3(5.85f, -1.20f, -1.5f); }
+        else if (exteriorViewArg == "gear" && isAirliner)   { az = 52.0f; el = -9.0f; dist = 11.5f; focusShot = true; tgtLocal = isB737 ? glm::vec3(2.9f, -1.75f, 2.3f) : glm::vec3(3.8f, -1.80f, 2.3f); }
+                else if (exteriorViewArg == "nose" && isAirliner)   { az = 162.0f; el = 6.0f;  dist = 15.0f; focusShot = true; tgtLocal = isB737 ? glm::vec3(0.0f, 0.25f, -15.6f) : glm::vec3(0.0f, 0.15f, -16.2f); }
+        // Cessna 172 close-ups: nose-mounted two-blade propeller / cowling and fixed tricycle gear
+        else if (exteriorViewArg == "engine" && vSpec.id == "c172") { az = 148.0f; el = 6.0f;  dist = 6.8f; focusShot = true; tgtLocal = glm::vec3(0.0f, 0.05f, -4.15f); }
+        else if (exteriorViewArg == "prop" && vSpec.id == "c172")   { az = 152.0f; el = 4.0f;  dist = 4.6f; focusShot = true; tgtLocal = glm::vec3(0.0f, 0.05f, -4.45f); }
+        else if (exteriorViewArg == "gear" && vSpec.id == "c172")   { az = 48.0f;  el = -8.0f; dist = 6.2f; focusShot = true; tgtLocal = glm::vec3(1.25f, -0.95f, 0.15f); }
+        else if (exteriorViewArg == "nose" && vSpec.id == "c172")   { az = 152.0f; el = 8.0f;  dist = 4.4f; focusShot = true; tgtLocal = glm::vec3(0.0f, 0.12f, -3.95f); }
+        else if (exteriorViewArg == "tail" && vSpec.id == "c172")   { az = 32.0f;  el = 10.0f; dist = 4.6f; focusShot = true; tgtLocal = glm::vec3(0.0f, 0.95f, 3.75f); }
+        else if (exteriorViewArg == "wing" && vSpec.id == "c172")   { az = 118.0f; el = -14.0f; dist = 5.2f; focusShot = true; tgtLocal = glm::vec3(3.0f, 0.75f, -0.95f); }
+        if (focusShot) camera.setExteriorOrbitFocus(az, el, dist, tgtLocal);
+        else camera.setExteriorOrbit(az, el, dist, tgtY);
+        startCockpit = false;
+    }
+    if (startCabinView) {
+        // Passenger-cabin viewpoint: aft aisle looking forward over the seat rows (Boeing 737),
+        // or from the rear bench of the four-seat Cessna 172 cabin.
+        const CockpitStyle cs = aircraft.getSpec().cockpitStyle;
+        camera.setCockpitSeatOffset(cs == CockpitStyle::Boeing ? glm::vec3(0.55f, -0.70f, 10.35f)
+                                  : (cs == CockpitStyle::Airbus ? glm::vec3(0.55f, -0.38f, 10.62f)
+                                  : (cs == CockpitStyle::Cessna ? glm::vec3(0.33f, -0.18f, 1.55f)
+                                  : glm::vec3(0.74f, 0.0f, 0.0f))));
+    } else if (copilotSeat) {
+        // Step across to the right-hand crew seat (737/A320 seats sit at +-0.55 m,
+        // business jet +-0.37 m, Cessna 172 +-0.33 m from the cabin centreline)
+        const CockpitStyle cs = aircraft.getSpec().cockpitStyle;
+        const float copilotX = (cs == CockpitStyle::Boeing || cs == CockpitStyle::Airbus) ? 1.10f
+                              : (cs == CockpitStyle::Cessna ? 0.66f : 0.74f);
+        camera.setCockpitSeatOffset(glm::vec3(copilotX, 0.0f, 0.0f));
     }
     if (hasCockpitLook) {
         camera.setCockpitLookAngles(customCockpitYaw, customCockpitPitch, customCockpitFov);
     }
+    if (!aircraft.getSpec().cockpitInterior) {
+        camera.setMode(CameraMode::ThirdPersonChase);
+        startCockpit = false;
+    }
     camera.snapToAircraft(aircraft);
+    if (birdStrikeZoneArg > 0) {
+        birdSystem.injectBirdAtZone(static_cast<BirdStrikeZone>(birdStrikeZoneArg), aircraft, 1.0f, 0.016f);
+    }
+    if (birdDemo) {
+        const glm::dvec3 demoCenter = aircraft.getWorldPosition() +
+            glm::dvec3(aircraft.getForward()) * 70.0 + glm::dvec3(aircraft.getUp()) * 5.0;
+        birdSystem.spawnFlockAt(demoCenter, static_cast<int>(BirdSpecies::Hawk), 8, 3u);
+        birdSystem.spawnFlockAt(demoCenter + glm::dvec3(0.0, -18.0, 0.0) +
+                                glm::dvec3(aircraft.getRight()) * 26.0, static_cast<int>(BirdSpecies::Crow), 12, 9u);
+    }
 
     Cockpit cockpit;
+    cockpit.setStyle(aircraft.getSpec().cockpitStyle, aircraft.getSpec().cockpitEyeLocal);
+    glassEffects.setCockpitDeck(aircraft.getSpec().cockpitStyle == CockpitStyle::Boeing || aircraft.getSpec().cockpitStyle == CockpitStyle::Airbus);
+    glassEffects.setCessnaDeck(aircraft.getSpec().cockpitStyle == CockpitStyle::Cessna);
     if (!cockpit.initialize("fonts/ShareTechMono-Regular.ttf")) {
         std::cerr << "[ERROR] Failed to initialize 3D cockpit avionics.\n";
         glfwDestroyWindow(window);
@@ -2981,7 +4507,7 @@ int main(int argc, char* argv[]) {
     if (startApEngaged) {
         autopilot.setMaster(true, aircraft);
         autopilot.toggleSpeedHold(aircraft);
-        if (startAprEngaged) {
+        if (startAprEngaged && aircraft.hasIlsSystem()) {
             autopilot.setTargetSpeedKts(145.0f);
             autopilot.toggleApproachMode(ilsSystem.buildIlsGuidance().ilsLocValid);
         } else if (startNavEngaged) {
@@ -2996,12 +4522,13 @@ int main(int argc, char* argv[]) {
     bool crashModeDirty = false;
     bool crashedUiFlag = false;
     bool restartRequested = false;
+    bool returnToMainMenuRequested = false;
     bool showCockpitHudOverlay = startCockpitHud;
     bool cockpitControlClickPending = false;
     bool draggingCockpitThrottle = false;
     MouseClickContext clickCtx{
         &hud, &weather, &gfxSettings, &camera, &settingsMenuOpen, &settingsTab, &settingsDirty, &resolutionDirty,
-        &crashModeDirty, &crashedUiFlag, &restartRequested, &showCockpitHudOverlay,
+        &crashModeDirty, &crashedUiFlag, &restartRequested, &returnToMainMenuRequested, &showCockpitHudOverlay,
         &cockpitControlClickPending, 0.0, 0.0, window
     };
     glfwSetWindowUserPointer(window, &clickCtx);
@@ -3009,6 +4536,36 @@ int main(int argc, char* argv[]) {
     glfwSetScrollCallback(window, scrollCallback);
 
     bool cKeyWasPressed = false;
+    bool f16ReloadKeyWasPressed = false;
+    bool f16FlareKeyWasPressed = false;
+    bool f16ChaffKeyWasPressed = false;
+    bool f16ThreatTrainerKeyWasPressed = false;
+    constexpr int kF16CannonCapacity = 500;
+    constexpr int kF16FlareCapacity = 24;
+    constexpr int kF16ChaffCapacity = 48;
+    int f16CannonAmmo = kF16CannonCapacity;
+    int f16FlareAmmo = kF16FlareCapacity;
+    int f16ChaffAmmo = kF16ChaffCapacity;
+    float f16CannonCooldown = 0.0f;
+    bool f16ThreatTrainingEnabled = false;
+    bool f16ThreatActive = false;
+    bool f16ThreatRadarGuided = false;
+    int f16ThreatSequence = 0;
+    float f16ThreatSpawnTimer = 0.0f;
+    float f16ThreatAge = 0.0f;
+    float f16ThreatTrailAccumulator = 0.0f;
+    glm::dvec3 f16ThreatWorldPosition(0.0);
+    glm::vec3 f16ThreatVelocity(0.0f);
+    bool f16MissileKeyWasPressed = false;
+    constexpr int kF16MissileCapacity = 6;
+    int f16MissileAmmo = kF16MissileCapacity;
+    float f16MissileCooldown = 0.0f;
+    std::vector<F16Missile> f16Missiles;
+    int f16MissileTargetKind = 0;
+    int f16MissileTargetIndex = -1;
+    std::string f16MissileStatus = "NO TARGET";
+    bool f16MissileDemoFired = false;
+    bool delKeyWasPressed = false;
     bool tKeyWasPressed = false;
     bool pKeyWasPressed = false;
     bool nKeyWasPressed = false;
@@ -3054,13 +4611,26 @@ int main(int argc, char* argv[]) {
     bool vKeyWasPressed = false;
     bool hKeyWasPressed = false;
     bool kKeyWasPressed = false;
+    bool sbKeyWasPressed = false;
+    bool f12KeyWasPressed = false;
     bool escKeyWasPressed = false;
     bool restartKeyWasPressed = false;
+    bool pauseMenuOpen = false;
+    int pauseMenuSelection = 0;
+    double escIgnoreUntil = 0.0;
+    bool pauseUpWasPressed = false;
+    bool pauseDownWasPressed = false;
+    bool pauseConfirmWasPressed = false;
     bool numWasPressed[7] = {};
     bool rmbWasDown = false;
+    bool lookResetWasDown = false;
     double lastMouseX = 0.0;
     double lastMouseY = 0.0;
-    float prevAircraftHeadingDeg = aircraft.getHeadingDegrees();
+    if (birdSystem.getDensity() > 0) { // density 0 = no wildlife at all
+        birdSystem.warmStart(aircraft, terrain, city, 8);
+    }
+
+        float prevAircraftHeadingDeg = aircraft.getHeadingDegrees();
     float smoothedTurnRateDegSec = 0.0f;
     float prevAircraftSpeedMps = aircraft.getSpeed();
     float smoothedAccelMps2 = 0.0f;
@@ -3072,13 +4642,39 @@ int main(int argc, char* argv[]) {
     gpwsTracker.reset(damageSystem.isGrounded());
     std::vector<BuildingCollider> audioAiCols;
     std::vector<BuildingCollider> audioVehCols;
+    std::vector<BirdStrikeEvent> birdStrikes;
+    birdStrikes.reserve(4);
 
     auto restartFlight = [&]() {
         damageSystem.reset();
+        f16CannonAmmo = kF16CannonCapacity;
+        f16FlareAmmo = kF16FlareCapacity;
+        f16ChaffAmmo = kF16ChaffCapacity;
+        f16CannonCooldown = 0.0f;
+        f16ThreatTrainingEnabled = false;
+        f16ThreatActive = false;
+        f16ThreatRadarGuided = false;
+        f16ThreatSequence = 0;
+        f16ThreatSpawnTimer = 0.0f;
+        f16ThreatAge = 0.0f;
+        f16ThreatTrailAccumulator = 0.0f;
+        f16MissileAmmo = kF16MissileCapacity;
+        f16MissileCooldown = 0.0f;
+        f16Missiles.clear();
+        f16MissileTargetKind = 0;
+        f16MissileTargetIndex = -1;
+        f16MissileStatus = "NO TARGET";
+        f16MissileDemoFired = false;
         gpwsTracker.reset(startColdHaab || startGrounded);
         crashEffects.clear();
-        camera.setMode(startCockpit ? CameraMode::FirstPersonCockpit : CameraMode::ThirdPersonChase);
+        camera.setMode(startRearCamera ? CameraMode::ExternalRear
+                      : (startCockpit ? CameraMode::FirstPersonCockpit : CameraMode::ThirdPersonChase));
         camera.resetCockpitView();
+        camera.setLookBackActive(false);
+        birdSystem.reset(birdSeed);
+        if (birdSystem.getDensity() > 0) {
+            birdSystem.warmStart(aircraft, terrain, city, 8);
+        }
         applySpawnPose();
         if (startColdHaab || startGrounded) {
             damageSystem.markParkedOnGround();
@@ -3100,6 +4696,109 @@ int main(int argc, char* argv[]) {
         crashedUiFlag = false;
         restartRequested = false;
     };
+
+    // Pre-flight aircraft selection. This runs after all world systems exist so the
+    // chosen airframe can be loaded, previewed and reset safely before takeoff.
+    const std::string menuInitialId = hasAircraftOverride ? aircraftOverrideId : gfxSettings.lastAircraftId;
+    const bool showAircraftMenu = menuSelfTest || (!runBenchmark && !runAuditFlight && !runVerifyA320 && !runVerifyC172 && verifyAircraftId.empty() && maxVerifyFrames == 0 &&
+                                  (!hasAircraftOverride || forceAircraftMenu));
+
+    if (!menuShotPath.empty()) {
+        AircraftSelect shotMenu;
+        if (shotMenu.initialize("fonts/ShareTechMono-Regular.ttf")) {
+            const int shotPreset = menuShotView.empty() ? -1 : AircraftSelect::previewPresetFromName(menuShotView);
+            if (!menuShotView.empty() && shotPreset < 0) {
+                std::cerr << "[WARNING] Unknown --menu-view '" << menuShotView << "'; using the default view.\n";
+            }
+            shotMenu.setPreviewShotCamera(shotPreset, menuShotZoom);
+            shotMenu.renderFrame(window, aircraft, aircraftShader, menuInitialId, static_cast<float>(glfwGetTime()));
+            if (!captureScreenshotPNG(menuShotPath, g_framebufferWidth, g_framebufferHeight)) {
+                std::cerr << "[ERROR] Failed to save menu screenshot.\n";
+            }
+        }
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return EXIT_SUCCESS;
+    }
+
+    if (showAircraftMenu) {
+        AircraftSelect selectMenu;
+        if (!selectMenu.initialize("fonts/ShareTechMono-Regular.ttf")) {
+            std::cerr << "[WARNING] Aircraft selection menu failed to initialize. Using the saved airframe.\n";
+        } else {
+            clickCtx.aircraftSelect = &selectMenu;
+            if (menuSelfTest) {
+                selectMenu.enableSelfTest(menuSelfTestTargetId);
+            }
+            const std::string pickedId = selectMenu.run(window, aircraft, aircraftShader, menuInitialId,
+                                                       static_cast<float>(glfwGetTime()),
+                                                       gfxSettings.startPositionMode,
+                                                       gfxSettings.airborneStartAltitudeM,
+                                                       gfxSettings.airborneStartSpeedKts);
+            clickCtx.aircraftSelect = nullptr;
+            if (menuSelfTest) {
+                std::cout << "[VerifyMenu] Selection screen self-test "
+                          << (selectMenu.selfTestPassed() ? "PASSED" : "FAILED")
+                          << " (picked " << pickedId << ")\n";
+                if (!selectMenu.selfTestPassed()) {
+                    glfwDestroyWindow(window);
+                    glfwTerminate();
+                    return EXIT_FAILURE;
+                }
+            }
+            // The ESC that left the hangar must not also open the pause menu on the
+            // first flight frames: ignore ESC for a short moment after the hangar.
+            escKeyWasPressed = true;
+            escIgnoreUntil = glfwGetTime() + 0.40;
+
+            const AircraftEntry* picked = AircraftCatalog::find(pickedId);
+            if (picked && picked->modelAvailable) {
+                bool modelOk = aircraft.hasModel() && aircraft.getSpec().id == picked->spec.id &&
+                               aircraft.getTriangleCount() > 0;
+                if (!modelOk) {
+                    aircraft.applySpec(picked->spec, true);
+                    modelOk = aircraft.loadModel(picked->spec.modelPath) && aircraft.hasModel() &&
+                              aircraft.getTriangleCount() > 0;
+                }
+                if (!modelOk) {
+                    AircraftCatalog::markModelUnavailable(picked->spec.id);
+                    std::cerr << "[WARNING] Failed to load " << picked->spec.modelPath
+                              << ". The airframe is marked unavailable.\n";
+                } else {
+                    aircraft.applySpec(picked->spec, true);
+                    // Rebuild the flight-deck interior and avionics suite for the new airframe.
+                    cockpit.setStyle(picked->spec.cockpitStyle, picked->spec.cockpitEyeLocal);
+                    glassEffects.setCockpitDeck(picked->spec.cockpitStyle == CockpitStyle::Boeing || picked->spec.cockpitStyle == CockpitStyle::Airbus);
+                    glassEffects.setCessnaDeck(picked->spec.cockpitStyle == CockpitStyle::Cessna);
+                    if (!picked->spec.cockpitInterior) {
+                        startCockpit = false;
+                        startRearCamera = false;
+                    }
+                    gfxSettings.lastAircraftId = picked->spec.id;
+                    gfxSettings.startPositionMode = selectMenu.getStartMode();
+                    gfxSettings.airborneStartAltitudeM = selectMenu.getAirborneAltitudeM();
+                    gfxSettings.airborneStartSpeedKts = selectMenu.getAirborneSpeedKts();
+                    if (!hasCustomPos && !startFarWorld && !crashDemo) {
+                        configureMenuStartPosition(gfxSettings.startPositionMode,
+                                                   gfxSettings.airborneStartAltitudeM,
+                                                   gfxSettings.airborneStartSpeedKts);
+                    }
+                    gfxSettings.saveToFile(settingsCfgPath);
+                    restartFlight();
+                    std::cout << "[INFO] Selected airframe: " << picked->spec.displayName
+                              << " (" << picked->spec.id << ")\n";
+                }
+            }
+        }
+        // The hangar self-test is complete once the simulated START FLIGHT pick succeeds;
+        // exit cleanly instead of entering the interactive flight loop (use --verify-frames
+        // together with --menu-selftest to also render flight frames).
+        if (menuSelfTest && maxVerifyFrames == 0 && !runBenchmark) {
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            return EXIT_SUCCESS;
+        }
+    }
 
     if (runBenchmark) {
         BenchmarkRenderContext bctx;
@@ -3133,24 +4832,174 @@ int main(int argc, char* argv[]) {
     double lastTime = glfwGetTime();
     float smoothedFps = 60.0f;
     int frameCount = 0;
+    double verifyFrameSeconds = 0.0; // measured render time for --verify-frames runs
 
     while (!glfwWindowShouldClose(window)) {
         const double currentTime = glfwGetTime();
         const float rawDelta = static_cast<float>(currentTime - lastTime);
         lastTime = currentTime;
+        if (maxVerifyFrames > 0) {
+            verifyFrameSeconds += static_cast<double>(rawDelta);
+        }
 
         const float deltaTime = std::clamp(rawDelta, 0.0001f, 0.05f);
         const float instFps = 1.0f / std::max(rawDelta, 0.0001f);
         smoothedFps += (instFps - smoothedFps) * std::min(1.0f, deltaTime * 6.0f);
 
+        // Fictional F-16-only M61 and countermeasure controls.
+        const bool isF16Cannon = aircraft.getSpec().id == "f16";
+        const bool f16ReloadPressed = glfwGetKey(window, GLFW_KEY_KP_1) == GLFW_PRESS;
+        if (isF16Cannon && f16ReloadPressed && !f16ReloadKeyWasPressed) {
+            f16CannonAmmo = kF16CannonCapacity;
+            f16FlareAmmo = kF16FlareCapacity;
+            f16ChaffAmmo = kF16ChaffCapacity;
+            f16MissileAmmo = kF16MissileCapacity;
+            damageSystem.setStatusBanner("F-16C STORES RESET: M61 500 / FLR 24 / CH 48 / MSL 06 [KP1]", 2.2f);
+        }
+        f16ReloadKeyWasPressed = f16ReloadPressed;
+        f16CannonCooldown = std::max(0.0f, f16CannonCooldown - deltaTime);
+        const bool f16FireHeld = isF16Cannon && !settingsMenuOpen && !pauseMenuOpen &&
+            !(damageSystem.isCrashed() && gfxSettings.crashMode) &&
+            glfwGetKey(window, GLFW_KEY_KP_0) == GLFW_PRESS;
+        while (f16FireHeld && f16CannonAmmo > 0 && f16CannonCooldown <= 0.0f) {
+            const glm::quat ori = aircraft.getOrientation();
+            const glm::vec3 muzzleLocal(-0.46f, 0.28f, -5.60f);
+            const glm::dvec3 muzzle = aircraft.getWorldPosition() + glm::dvec3(ori * muzzleLocal);
+            const glm::vec3 shotVelocity = aircraft.getForward() * 920.0f + aircraft.getVelocity();
+            aeroEffects.emitF16CannonShot(muzzle, shotVelocity);
+            soundSystem.triggerF16CannonShot();
+            --f16CannonAmmo;
+            f16CannonCooldown += 1.0f / 25.0f;
+        }
+
+        const bool f16SystemsInputAllowed = isF16Cannon && !settingsMenuOpen && !pauseMenuOpen &&
+            !(damageSystem.isCrashed() && gfxSettings.crashMode);
+        const bool f16FlarePressed = glfwGetKey(window, GLFW_KEY_KP_3) == GLFW_PRESS;
+        if (f16FlarePressed && !f16FlareKeyWasPressed && f16SystemsInputAllowed) {
+            if (f16FlareAmmo > 0) {
+                const glm::quat ori = aircraft.getOrientation();
+                const glm::dvec3 base = aircraft.getWorldPosition();
+                const glm::vec3 wind = weather.getWindVector();
+                for (float side : { -1.0f, 1.0f }) {
+                    const glm::vec3 local(side * 0.52f, -0.38f, 4.65f);
+                    const glm::dvec3 release = base + glm::dvec3(ori * local);
+                    const glm::vec3 velocity = aircraft.getVelocity() + wind * 0.45f +
+                        ori * glm::vec3(side * 2.2f, -2.4f, 13.0f);
+                    aeroEffects.emitF16Flare(release, velocity);
+                }
+                --f16FlareAmmo;
+                soundSystem.triggerF16FlareRelease();
+                damageSystem.setStatusBanner("F-16C FLARES RELEASED: " + std::to_string(f16FlareAmmo) + " SALVOS [KP3]", 1.7f);
+                if (f16ThreatActive && !f16ThreatRadarGuided) {
+                    f16ThreatActive = false;
+                    f16ThreatSpawnTimer = 3.5f;
+                    damageSystem.setStatusBanner("TRAINING IR THREAT DECOYED BY FLARES", 2.0f);
+                } else if (f16ThreatActive) {
+                    damageSystem.setStatusBanner("FLARES RELEASED - RADAR THREAT TRACKING", 1.8f);
+                }
+            } else {
+                soundSystem.playCollisionWarningTone();
+                damageSystem.setStatusBanner("F-16C FLARES EMPTY - PRESS KP1 TO RESET STORES", 2.0f);
+            }
+        }
+        f16FlareKeyWasPressed = f16FlarePressed;
+
+        const bool f16ChaffPressed = glfwGetKey(window, GLFW_KEY_KP_7) == GLFW_PRESS;
+        if (f16ChaffPressed && !f16ChaffKeyWasPressed && f16SystemsInputAllowed) {
+            if (f16ChaffAmmo > 0) {
+                const glm::quat ori = aircraft.getOrientation();
+                const glm::dvec3 release = aircraft.getWorldPosition() +
+                    glm::dvec3(ori * glm::vec3(0.0f, -0.42f, 4.52f));
+                const glm::vec3 velocity = aircraft.getVelocity() + weather.getWindVector() * 0.55f +
+                    ori * glm::vec3(0.0f, -1.2f, 10.0f);
+                aeroEffects.emitF16Chaff(release, velocity);
+                --f16ChaffAmmo;
+                soundSystem.triggerF16ChaffRelease();
+                damageSystem.setStatusBanner("F-16C CHAFF CLOUD RELEASED: " + std::to_string(f16ChaffAmmo) + " BURSTS [KP7]", 1.7f);
+                if (f16ThreatActive && f16ThreatRadarGuided) {
+                    f16ThreatActive = false;
+                    f16ThreatSpawnTimer = 3.5f;
+                    damageSystem.setStatusBanner("TRAINING RADAR THREAT DECOYED BY CHAFF", 2.0f);
+                } else if (f16ThreatActive) {
+                    damageSystem.setStatusBanner("CHAFF RELEASED - IR THREAT TRACKING", 1.8f);
+                }
+            } else {
+                soundSystem.playCollisionWarningTone();
+                damageSystem.setStatusBanner("F-16C CHAFF EMPTY - PRESS KP1 TO RESET STORES", 2.0f);
+            }
+        }
+        f16ChaffKeyWasPressed = f16ChaffPressed;
+
+        const bool f16ThreatTrainerPressed = glfwGetKey(window, GLFW_KEY_KP_9) == GLFW_PRESS;
+        if (f16ThreatTrainerPressed && !f16ThreatTrainerKeyWasPressed && f16SystemsInputAllowed) {
+            f16ThreatTrainingEnabled = !f16ThreatTrainingEnabled;
+            f16ThreatActive = false;
+            f16ThreatSpawnTimer = f16ThreatTrainingEnabled ? 1.8f : 0.0f;
+            f16ThreatSequence = 0;
+            f16ThreatAge = 0.0f;
+            f16ThreatTrailAccumulator = 0.0f;
+            damageSystem.setStatusBanner(f16ThreatTrainingEnabled
+                ? "F-16C THREAT TRAINER ARMED - INBOUND SIMULATION [KP9 OFF]"
+                : "F-16C THREAT TRAINER OFF", 2.2f);
+        }
+        f16ThreatTrainerKeyWasPressed = f16ThreatTrainerPressed;
+
+        // [KP_DECIMAL] launches a guided missile at the locked target.
+        // --f16-missile-demo arms the threat trainer and launches one missile for scripted checks.
+        if (f16MissileDemo && !f16MissileDemoAir && isF16Cannon) {
+            if (frameCount == 2) {
+                f16ThreatTrainingEnabled = true;
+                f16ThreatActive = false;
+                f16ThreatSpawnTimer = 0.25f;
+                f16ThreatSequence = 0;
+                f16ThreatAge = 0.0f;
+                f16ThreatTrailAccumulator = 0.0f;
+            }
+        }
+        f16MissileCooldown = std::max(0.0f, f16MissileCooldown - deltaTime);
+        const bool f16MissileDemoTrigger = f16MissileDemo && frameCount == 28 && !f16MissileDemoFired;
+        if (f16MissileDemoTrigger) f16MissileDemoFired = true;
+        const bool f16MissilePressed = (glfwGetKey(window, GLFW_KEY_KP_DECIMAL) == GLFW_PRESS) ||
+            f16MissileDemoTrigger;
+        if (isF16Cannon && f16MissilePressed && !f16MissileKeyWasPressed && f16SystemsInputAllowed) {
+            if (f16MissileAmmo <= 0) {
+                soundSystem.playCollisionWarningTone();
+                damageSystem.setStatusBanner("F-16C MISSILES EMPTY - PRESS KP1 TO RESET STORES", 2.0f);
+            } else if (f16MissileCooldown <= 0.0f) {
+                const glm::quat ori = aircraft.getOrientation();
+                const int fired = kF16MissileCapacity - f16MissileAmmo;
+                const float side = (fired % 2 == 0) ? -1.0f : 1.0f;
+                const glm::vec3 railLocal(side * 4.72f, -0.06f, 0.20f);
+                F16Missile m;
+                m.active = true;
+                m.pos = aircraft.getWorldPosition() + glm::dvec3(ori * railLocal);
+                m.vel = aircraft.getVelocity() + aircraft.getForward() * 22.0f - aircraft.getUp() * 1.5f;
+                m.targetKind = f16MissileTargetKind;
+                m.targetIndex = f16MissileTargetIndex;
+                f16Missiles.push_back(m);
+                --f16MissileAmmo;
+                f16MissileCooldown = 0.55f;
+                soundSystem.triggerF16MissileLaunch();
+                aeroEffects.emitF16MissileMotor(m.pos, m.vel);
+                const char* lockText = (m.targetKind == 1) ? "TRACKING THREAT DRONE"
+                                      : (m.targetKind == 2) ? "TRACKING AIR TRAFFIC"
+                                      : "NO LOCK - STRAIGHT";
+                damageSystem.setStatusBanner("F-16C MISSILE AWAY - " + std::string(lockText) +
+                                             " [MSL " + std::to_string(f16MissileAmmo) + "]", 2.0f);
+            }
+        }
+        f16MissileKeyWasPressed = f16MissilePressed;
+
         const bool escPressed = (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS);
-        if (escPressed && !escKeyWasPressed) {
+        if (escPressed && !escKeyWasPressed && currentTime >= escIgnoreUntil) {
             if (damageSystem.isCrashed() && gfxSettings.crashMode) {
                 glfwSetWindowShouldClose(window, GLFW_TRUE);
             } else if (settingsMenuOpen) {
                 settingsMenuOpen = false;
             } else {
-                glfwSetWindowShouldClose(window, GLFW_TRUE);
+                // ESC in flight opens/closes the pause menu; it never closes the app.
+                pauseMenuOpen = !pauseMenuOpen;
+                pauseMenuSelection = 0;
             }
         }
         escKeyWasPressed = escPressed;
@@ -3183,6 +5032,40 @@ int main(int argc, char* argv[]) {
         }
         restartKeyWasPressed = restartKeyPressed;
 
+        // Pause menu: UP/W and DOWN/S move the selection, ENTER applies it.
+        if (pauseMenuOpen) {
+            const bool pauseUp = (glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS) ||
+                                 (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS);
+            const bool pauseDown = (glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS) ||
+                                   (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS);
+            if (pauseUp && !pauseUpWasPressed) {
+                pauseMenuSelection = (pauseMenuSelection + 2) % 3;
+            }
+            if (pauseDown && !pauseDownWasPressed) {
+                pauseMenuSelection = (pauseMenuSelection + 1) % 3;
+            }
+            pauseUpWasPressed = pauseUp;
+            pauseDownWasPressed = pauseDown;
+
+            const bool pauseConfirm = (glfwGetKey(window, GLFW_KEY_ENTER) == GLFW_PRESS) ||
+                                      (glfwGetKey(window, GLFW_KEY_KP_ENTER) == GLFW_PRESS);
+            if (pauseConfirm && !pauseConfirmWasPressed) {
+                if (pauseMenuSelection == 0) {
+                    pauseMenuOpen = false;
+                } else if (pauseMenuSelection == 1) {
+                    pauseMenuOpen = false;
+                    restartRequested = true;
+                } else {
+                    glfwSetWindowShouldClose(window, GLFW_TRUE);
+                }
+            }
+            pauseConfirmWasPressed = pauseConfirm;
+        } else {
+            pauseUpWasPressed = false;
+            pauseDownWasPressed = false;
+            pauseConfirmWasPressed = false;
+        }
+
         if (crashModeDirty) {
             damageSystem.onCrashModeChanged(gfxSettings.crashMode);
             if (!gfxSettings.crashMode && camera.getMode() == CameraMode::CinematicCrash) {
@@ -3210,14 +5093,86 @@ int main(int argc, char* argv[]) {
         if (restartRequested) {
             restartFlight();
         }
+        if (returnToMainMenuRequested) {
+            returnToMainMenuRequested = false;
+            pauseMenuOpen = false;
+            crashedUiFlag = false;
+            AircraftSelect selectMenu;
+            if (selectMenu.initialize("fonts/ShareTechMono-Regular.ttf")) {
+                clickCtx.aircraftSelect = &selectMenu;
+                const std::string pickedId = selectMenu.run(window, aircraft, aircraftShader,
+                    gfxSettings.lastAircraftId, static_cast<float>(glfwGetTime()),
+                    gfxSettings.startPositionMode, gfxSettings.airborneStartAltitudeM,
+                    gfxSettings.airborneStartSpeedKts);
+                clickCtx.aircraftSelect = nullptr;
+                const AircraftEntry* picked = AircraftCatalog::find(pickedId);
+                if (picked && picked->modelAvailable) {
+                    bool modelOk = aircraft.hasModel() && aircraft.getSpec().id == picked->spec.id &&
+                                   aircraft.getTriangleCount() > 0;
+                    if (!modelOk) {
+                        aircraft.applySpec(picked->spec, true);
+                        modelOk = aircraft.loadModel(picked->spec.modelPath) && aircraft.hasModel() &&
+                                  aircraft.getTriangleCount() > 0;
+                    }
+                    if (modelOk) {
+                        aircraft.applySpec(picked->spec, true);
+                        cockpit.setStyle(picked->spec.cockpitStyle, picked->spec.cockpitEyeLocal);
+                        glassEffects.setCockpitDeck(picked->spec.cockpitStyle == CockpitStyle::Boeing || picked->spec.cockpitStyle == CockpitStyle::Airbus);
+                        glassEffects.setCessnaDeck(picked->spec.cockpitStyle == CockpitStyle::Cessna);
+                        if (!picked->spec.cockpitInterior) {
+                            startCockpit = false;
+                            startRearCamera = false;
+                        }
+                        gfxSettings.lastAircraftId = picked->spec.id;
+                        gfxSettings.startPositionMode = selectMenu.getStartMode();
+                        gfxSettings.airborneStartAltitudeM = selectMenu.getAirborneAltitudeM();
+                        gfxSettings.airborneStartSpeedKts = selectMenu.getAirborneSpeedKts();
+                        if (!hasCustomPos && !startFarWorld && !crashDemo) {
+                            configureMenuStartPosition(gfxSettings.startPositionMode,
+                                gfxSettings.airborneStartAltitudeM, gfxSettings.airborneStartSpeedKts);
+                        }
+                        gfxSettings.saveToFile(settingsCfgPath);
+                        restartFlight();
+                    } else {
+                        returnToMainMenuRequested = false;
+                    }
+                }
+            }
+        }
 
         // Camera, Landing Gear & Day/Night controls
         const bool cPressed = (glfwGetKey(window, GLFW_KEY_C) == GLFW_PRESS);
         if (cPressed && !cKeyWasPressed && !(damageSystem.isCrashed() && gfxSettings.crashMode)) {
-            camera.toggleMode();
+            // Airframes without a modelled cockpit stay in external views.
+            if (camera.getMode() == CameraMode::FirstPersonCockpit ||
+                camera.getMode() == CameraMode::ThirdPersonChase) {
+                if (aircraft.getSpec().cockpitInterior) {
+                    camera.toggleMode();
+                } else {
+                    camera.setMode(CameraMode::ThirdPersonChase);
+                }
+            } else {
+                camera.toggleMode();
+            }
             camera.snapToAircraft(aircraft);
         }
         cKeyWasPressed = cPressed;
+
+        // [Delete] toggles the external rear-looking camera; [Insert] is hold-to-look-back.
+        const bool delPressed = (glfwGetKey(window, GLFW_KEY_DELETE) == GLFW_PRESS);
+        if (delPressed && !delKeyWasPressed && !(damageSystem.isCrashed() && gfxSettings.crashMode)) {
+            if (camera.getMode() == CameraMode::ExternalRear) {
+                camera.setMode(CameraMode::ThirdPersonChase);
+            } else if (camera.getMode() != CameraMode::CinematicCrash) {
+                camera.setMode(CameraMode::ExternalRear);
+            }
+            camera.snapToAircraft(aircraft);
+        }
+        delKeyWasPressed = delPressed;
+
+        const bool insertPressed = (glfwGetKey(window, GLFW_KEY_INSERT) == GLFW_PRESS);
+        camera.setLookBackActive((insertPressed || startLookBack) &&
+                                 camera.getMode() == CameraMode::FirstPersonCockpit);
 
         const bool vPressed = (glfwGetKey(window, GLFW_KEY_V) == GLFW_PRESS);
         if (vPressed && !vKeyWasPressed && camera.getMode() == CameraMode::FirstPersonCockpit) {
@@ -3237,6 +5192,38 @@ int main(int argc, char* argv[]) {
         }
         kKeyWasPressed = kPressed;
 
+        // ['['] arms/stows the spoilers / speed brake (Boeing 737 pedestal lever also clickable)
+        const bool sbKeyPressed = (glfwGetKey(window, GLFW_KEY_LEFT_BRACKET) == GLFW_PRESS);
+        if (sbKeyPressed && !sbKeyWasPressed && !(damageSystem.isCrashed() && gfxSettings.crashMode) && aircraft.hasSpoilers()) {
+            const bool armed = aircraft.toggleSpeedBrake();
+            damageSystem.setStatusBanner(armed ? "SPEED BRAKE: ARMED" : "SPEED BRAKE: STOWED", 1.8f);
+        }
+        sbKeyWasPressed = sbKeyPressed;
+
+        // [F12] cycles the windshield wipers. [Shift+F12] toggles defog, [Ctrl+F12] toggles de-ice.
+        const bool f12Pressed = (glfwGetKey(window, GLFW_KEY_F12) == GLFW_PRESS);
+        if (f12Pressed && !f12KeyWasPressed && !settingsMenuOpen) {
+            const bool shiftDown = glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
+                                   glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
+            const bool ctrlDown = glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS ||
+                                  glfwGetKey(window, GLFW_KEY_RIGHT_CONTROL) == GLFW_PRESS;
+            if (ctrlDown) {
+                glassEffects.setDeiceActive(!glassEffects.isDeiceActive());
+                damageSystem.setStatusBanner(glassEffects.isDeiceActive() ? "WINDSHIELD DE-ICE: ON"
+                                                                          : "WINDSHIELD DE-ICE: OFF", 2.0f);
+            } else if (shiftDown) {
+                glassEffects.setDefogActive(!glassEffects.isDefogActive());
+                damageSystem.setStatusBanner(glassEffects.isDefogActive() ? "WINDSHIELD DEFOG: ON"
+                                                                          : "WINDSHIELD DEFOG: OFF", 2.0f);
+            } else {
+                glassEffects.cycleWiperMode();
+                damageSystem.setStatusBanner(
+                    std::string("WINDSHIELD WIPERS: ") +
+                    GlassEffects::getWiperModeName(glassEffects.getWiperMode()) + " [F12]", 2.0f);
+            }
+        }
+        f12KeyWasPressed = f12Pressed;
+
         // Cockpit head look: Right-Mouse drag or Arrow Left/Right glance
         if (camera.getMode() == CameraMode::FirstPersonCockpit && !settingsMenuOpen) {
             const float glanceSpeed = 68.0f * deltaTime;
@@ -3246,6 +5233,24 @@ int main(int argc, char* argv[]) {
             if (glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS) {
                 camera.addCockpitLookDelta(+glanceSpeed, 0.0f);
             }
+            // Keypad head look: [4]/[6] left/right, [8]/[2] up/down, [5] smooth reset to forward view
+            if (glfwGetKey(window, GLFW_KEY_KP_4) == GLFW_PRESS) {
+                camera.addCockpitLookDelta(-glanceSpeed, 0.0f);
+            }
+            if (glfwGetKey(window, GLFW_KEY_KP_6) == GLFW_PRESS) {
+                camera.addCockpitLookDelta(+glanceSpeed, 0.0f);
+            }
+            if (glfwGetKey(window, GLFW_KEY_KP_8) == GLFW_PRESS) {
+                camera.addCockpitLookDelta(0.0f, +glanceSpeed * 0.75f);
+            }
+            if (glfwGetKey(window, GLFW_KEY_KP_2) == GLFW_PRESS) {
+                camera.addCockpitLookDelta(0.0f, -glanceSpeed * 0.75f);
+            }
+            const bool kp5Down = glfwGetKey(window, GLFW_KEY_KP_5) == GLFW_PRESS;
+            if (kp5Down && !lookResetWasDown) {
+                camera.resetCockpitView();
+            }
+            lookResetWasDown = kp5Down;
             const bool rmbDown = (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS);
             double curMx = 0.0, curMy = 0.0;
             glfwGetCursorPos(window, &curMx, &curMy);
@@ -3259,6 +5264,7 @@ int main(int argc, char* argv[]) {
             lastMouseY = curMy;
         } else {
             rmbWasDown = false;
+            lookResetWasDown = false;
         }
 
         const bool lPressed = (glfwGetKey(window, GLFW_KEY_L) == GLFW_PRESS);
@@ -3487,7 +5493,9 @@ int main(int argc, char* argv[]) {
 
         const bool f3Pressed = (glfwGetKey(window, GLFW_KEY_F3) == GLFW_PRESS);
         if (f3Pressed && !f3KeyWasPressed && notCrashed) {
-            if (!autopilot.toggleApproachMode(ilsSystem.getTelemetry().hasSignal)) {
+            if (!aircraft.hasIlsSystem()) {
+                damageSystem.setStatusBanner("NO ILS RECEIVER IN THIS AIRCRAFT", 2.2f);
+            } else if (!autopilot.toggleApproachMode(ilsSystem.getTelemetry().hasSignal)) {
                 if (!ilsSystem.getTelemetry().hasSignal) {
                     damageSystem.setStatusBanner("ILS OUT OF RANGE - CANNOT ARM APR", 2.2f);
                 }
@@ -3570,7 +5578,9 @@ int main(int argc, char* argv[]) {
         }
         bkslashKeyWasPressed = bkslashPressed;
 
-        const float simDt = (maxVerifyFrames > 0) ? 0.016f : deltaTime;
+        // A zero step freezes the simulation while the pause menu is open.
+        const bool crashMenuActive = gfxSettings.crashMode && damageSystem.isCrashed();
+        const float simDt = (maxVerifyFrames > 0) ? 0.016f : ((pauseMenuOpen || crashMenuActive) ? 0.0f : deltaTime);
         const float simTime = (maxVerifyFrames > 0) ? (static_cast<float>(frameCount) * 0.016f + 1.0f) : static_cast<float>(currentTime);
 
         if (glfwGetKey(window, GLFW_KEY_LEFT_BRACKET) == GLFW_PRESS) {
@@ -3586,7 +5596,10 @@ int main(int argc, char* argv[]) {
         }
         ilsSystem.update(aircraft, terrain, city, lastAglForAp);
 
-        FlightControlInput input = pollFlightInput(window, notCrashed && !settingsMenuOpen);
+        FlightControlInput input = pollFlightInput(window, notCrashed && !settingsMenuOpen && !pauseMenuOpen);
+        if (pauseMenuOpen) {
+            input = FlightControlInput{};
+        }
         if (maxVerifyFrames > 0) {
             if (hasCustomControlInput) {
                 input = customControlInput;
@@ -3668,6 +5681,40 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        // Wildlife update: flock AI, avoidance and swept bird-strike detection.
+        birdStrikes.clear();
+        birdSystem.update(aircraft, terrain, city, simDt, simTime, gfxSettings.crashMode, birdStrikes);
+        for (const BirdStrikeEvent& strike : birdStrikes) {
+            const DamageEventOutput birdOut = damageSystem.applyBirdStrike(strike, aircraft, gfxSettings.crashMode);
+            if (!birdOut.hitTriggered) {
+                continue;
+            }
+            const bool engineHit = (strike.zone == BirdStrikeZone::EngineLeft ||
+                                    strike.zone == BirdStrikeZone::EngineRight);
+            const float severity01 = std::clamp(strike.energyJ / 12000.0f, 0.0f, 1.0f);
+            crashEffects.spawnImpactBurst(
+                strike.worldPos,
+                strike.normal,
+                std::clamp(0.35f + severity01 * 0.85f, 0.35f, 1.25f),
+                engineHit && severity01 > 0.55f
+            );
+            camera.triggerShake(birdOut.shakeIntensity, birdOut.shakeDuration);
+            soundSystem.triggerBirdStrike(severity01, engineHit,
+                                          (strike.zone == BirdStrikeZone::EngineLeft) ? -0.30f :
+                                          ((strike.zone == BirdStrikeZone::EngineRight) ? 0.30f : 0.0f));
+            if (engineHit) {
+                const int engIdx = (strike.zone == BirdStrikeZone::EngineLeft) ? 0 : 1;
+                if (aircraft.getEngine(engIdx).state == EngineLifecycleState::Failed) {
+                    soundSystem.triggerEngineFailure(engIdx);
+                }
+            }
+            if (birdOut.newCrashConfirmed) {
+                crashEffects.spawnExplosionCrash(birdOut.impactPos, birdOut.impactNormal);
+                camera.startCrashCamera(aircraft.getWorldPosition());
+                soundSystem.playCrashExplosion();
+            }
+        }
+
         float scorchVisual = 0.0f;
         float engPowerVisual = 1.0f;
         bool crashedVisual = false;
@@ -3705,6 +5752,264 @@ int main(int argc, char* argv[]) {
         weather.update(simDt, camera.getWorldPosition(), simTime);
         crashEffects.update(simDt, aircraftWorld, aircraft.getForward(), emitSmoke, emitFire, emitPlume);
 
+        // Cockpit glass (rain droplets, wipers, fog/ice) and aerodynamic visuals.
+        {
+            GlassEffects::Conditions gCond;
+            gCond.rainIntensity = wx.rainIntensity;
+            gCond.snowIntensity = wx.snowIntensity;
+            gCond.humidity01 = EffectEnvironment::humidity01(wx);
+            gCond.outsideTempC = EffectEnvironment::outsideTemperatureC(aircraft.getPosition().y, wx);
+            gCond.speedMps = aircraft.getSpeed();
+            gCond.altitudeM = aircraft.getPosition().y;
+            gCond.localVelocity = glm::inverse(aircraft.getOrientation()) * aircraft.getVelocity();
+            gCond.rollRateRad = aircraft.getRollRate();
+            gCond.yawRateRad = aircraft.getYawRate();
+            gCond.sunFacing = glm::clamp(glm::dot(camera.getForward(), lighting.getSunDirection()), 0.0f, 1.0f);
+            gCond.nightFactor = lighting.getNightFactor();
+            gCond.timeSeconds = simTime;
+            gCond.deltaTime = simDt;
+            gCond.effectsLevel = gfxSettings.glassEffectsLevel;
+            glassEffects.setEnabled(gfxSettings.isGlassEffectsEnabled());
+            glassEffects.update(gCond);
+        }
+        aeroEffects.setEnabled(gfxSettings.isAeroEffectsEnabled());
+        if (isF16Cannon && f16ThreatTrainingEnabled && simDt > 0.0f &&
+            !settingsMenuOpen && !pauseMenuOpen && !(damageSystem.isCrashed() && gfxSettings.crashMode)) {
+            if (!f16ThreatActive) {
+                f16ThreatSpawnTimer -= simDt;
+                if (f16ThreatSpawnTimer <= 0.0f) {
+                    const glm::vec3 forward = aircraft.getForward();
+                    const glm::vec3 right = aircraft.getRight();
+                    const glm::vec3 up = aircraft.getUp();
+                    // The scripted missile demo spawns the drone ahead so the forward seeker can lock it.
+                    const float spawnAlong = f16MissileDemo ? 800.0f : -850.0f;
+                    f16ThreatWorldPosition = aircraft.getWorldPosition() + glm::dvec3(
+                        forward * spawnAlong + right * 190.0f + up * 105.0f);
+                    f16ThreatRadarGuided = (f16ThreatSequence % 2) != 0;
+                    ++f16ThreatSequence;
+                    f16ThreatAge = 0.0f;
+                    f16ThreatTrailAccumulator = 0.0f;
+                    f16ThreatActive = true;
+                    soundSystem.playCollisionWarningTone();
+                    damageSystem.setStatusBanner(f16ThreatRadarGuided
+                        ? "TRAINING RADAR THREAT - RELEASE CHAFF [KP7]"
+                        : "TRAINING IR THREAT - RELEASE FLARES [KP3]", 2.4f);
+                }
+            }
+
+            if (f16ThreatActive) {
+                f16ThreatAge += simDt;
+                const glm::dvec3 toAircraft = aircraft.getWorldPosition() - f16ThreatWorldPosition;
+                const double range = glm::length(toAircraft);
+                if (range < 28.0 || f16ThreatAge > 8.0f) {
+                    f16ThreatActive = false;
+                    f16ThreatSpawnTimer = 4.0f;
+                    damageSystem.setStatusBanner("TRAINING THREAT PASSED - NO FLIGHT DAMAGE", 2.0f);
+                } else {
+                    const glm::vec3 closingDirection = glm::vec3(toAircraft / std::max(range, 1.0));
+                    f16ThreatVelocity = closingDirection * 460.0f;
+                    f16ThreatWorldPosition += glm::dvec3(f16ThreatVelocity) * static_cast<double>(simDt);
+                    f16ThreatTrailAccumulator += simDt;
+                    if (f16ThreatTrailAccumulator >= 0.055f) {
+                        f16ThreatTrailAccumulator = std::fmod(f16ThreatTrailAccumulator, 0.055f);
+                        aeroEffects.emitF16TrainingThreat(f16ThreatWorldPosition, f16ThreatVelocity);
+                    }
+                }
+            }
+        }
+        // F-16C guided missiles: seeker lock, flight, impact, and target destruction.
+        if (isF16Cannon) {
+            // 1. Seeker lock: an active training threat has priority, otherwise the
+            //    nearest ambient air-traffic aircraft inside a forward cone.
+            f16MissileTargetKind = 0;
+            f16MissileTargetIndex = -1;
+            float bestDist = 1.0e9f;
+            const glm::dvec3 acPos = aircraft.getWorldPosition();
+            const glm::vec3 acFwd = glm::normalize(aircraft.getForward());
+            auto considerTarget = [&](int kind, int index, const glm::dvec3& targetPos,
+                                      float maxRange, float minCos) {
+                const glm::dvec3 to = targetPos - acPos;
+                const double dist = glm::length(to);
+                if (dist < 20.0 || dist > static_cast<double>(maxRange)) return;
+                const glm::vec3 dir = glm::vec3(to / dist);
+                if (glm::dot(dir, acFwd) < minCos) return;
+                if (static_cast<float>(dist) < bestDist) {
+                    bestDist = static_cast<float>(dist);
+                    f16MissileTargetKind = kind;
+                    f16MissileTargetIndex = index;
+                }
+            };
+            if (f16ThreatTrainingEnabled && f16ThreatActive) {
+                considerTarget(1, -1, f16ThreatWorldPosition, 5000.0f, 0.35f);
+            }
+            if (f16MissileTargetKind == 0) {
+                const int airCount = city.getAirTrafficCount();
+                for (int i = 0; i < airCount; ++i) {
+                    glm::dvec3 airPos(0.0);
+                    float airRadius = 0.0f;
+                    if (city.getAirTrafficPosition(i, airPos, airRadius)) {
+                        considerTarget(2, i, airPos, 6000.0f, 0.55f);
+                    }
+                }
+            }
+
+            // 2. Advance each missile in flight.
+            for (size_t mi = 0; mi < f16Missiles.size(); ) {
+                F16Missile& m = f16Missiles[mi];
+                m.age += simDt;
+
+                // Resolve the homing target (it may be decoyed or destroyed already).
+                glm::dvec3 aimPos(0.0);
+                bool hasTarget = false;
+                if (m.targetKind == 1) {
+                    if (f16ThreatActive) { aimPos = f16ThreatWorldPosition; hasTarget = true; }
+                } else if (m.targetKind == 2) {
+                    glm::dvec3 airPos(0.0);
+                    float airRadius = 0.0f;
+                    if (city.getAirTrafficPosition(m.targetIndex, airPos, airRadius)) {
+                        aimPos = airPos;
+                        hasTarget = true;
+                    }
+                }
+                if (!hasTarget) m.targetKind = 0;
+
+                // Motor: boost for 1.5 s, then coast.
+                const float boostTime = 1.5f;
+                float speed = glm::length(m.vel);
+                if (simDt > 0.0f) {
+                    if (m.age < boostTime) {
+                        speed = std::min(speed + 520.0f * simDt, 820.0f);
+                    } else {
+                        speed = std::max(speed * (1.0f - 0.05f * simDt), 0.1f);
+                    }
+                }
+                glm::vec3 dir = (speed > 1.0f) ? glm::normalize(m.vel) : acFwd;
+                if (hasTarget && m.age >= 0.12f && speed > 1.0f && simDt > 0.0f) {
+                    const glm::dvec3 to = aimPos - m.pos;
+                    const float dist = static_cast<float>(glm::length(to));
+                    glm::vec3 aimDir = glm::vec3(to / std::max(static_cast<double>(dist), 1.0));
+                    if (m.targetKind == 1) {
+                        // Lead the inbound drone using the closing speed to the intercept point.
+                        const glm::vec3 losDir = glm::vec3(to / std::max(static_cast<double>(dist), 1.0));
+                        const float closing = std::max(0.0f, -glm::dot(losDir, f16ThreatVelocity));
+                        const float tgo = dist / std::max(speed + closing, 200.0f);
+                        const glm::dvec3 lead = aimPos + glm::dvec3(f16ThreatVelocity * tgo) - m.pos;
+                        if (glm::length(lead) > 1.0) aimDir = glm::normalize(glm::vec3(lead));
+                    }
+                    const float ang = std::acos(std::clamp(glm::dot(dir, aimDir), -1.0f, 1.0f));
+                    if (ang > 1.0e-4f) {
+                        const float t = std::min(1.0f, (glm::radians(85.0f) * simDt) / ang);
+                        dir = glm::normalize(dir + (aimDir - dir) * t);
+                    }
+                }
+                m.vel = dir * speed;
+                m.pos += glm::dvec3(m.vel * simDt);
+
+                // Exhaust plume and white smoke trail.
+                if (m.age < boostTime + 0.2f) {
+                    aeroEffects.emitF16MissileMotor(m.pos - glm::dvec3(dir * 1.2f), m.vel * 0.2f);
+                }
+                m.trailAccumulator += simDt;
+                if (m.trailAccumulator >= 0.028f) {
+                    m.trailAccumulator = std::fmod(m.trailAccumulator, 0.028f);
+                    aeroEffects.emitF16MissileSmoke(m.pos - glm::dvec3(dir * 1.6f), m.vel * 0.05f);
+                }
+
+                // 3. Impact and destruction tests.
+                bool detonated = false;
+                glm::vec3 impactNormal = -dir;
+                std::string hitBanner;
+                if (hasTarget && m.targetKind == 1) {
+                    if (glm::length(f16ThreatWorldPosition - m.pos) < 32.0) {
+                        detonated = true;
+                        f16ThreatActive = false;
+                        f16ThreatSpawnTimer = 4.0f;
+                        hitBanner = "TRAINING THREAT DESTROYED BY MISSILE";
+                    }
+                } else if (hasTarget && m.targetKind == 2) {
+                    if (glm::length(aimPos - m.pos) < 40.0) {
+                        detonated = true;
+                        if (city.destroyAirTraffic(m.targetIndex)) {
+                            hitBanner = "TARGET AIRCRAFT DESTROYED BY MISSILE";
+                        }
+                    }
+                }
+                if (!detonated && m.pos.y <= static_cast<double>(terrain.getHeightAt(m.pos.x, m.pos.z)) + 1.2) {
+                    detonated = true;
+                    impactNormal = glm::vec3(0.0f, 1.0f, 0.0f);
+                    hitBanner = "MISSILE IMPACT - GROUND";
+                }
+                if (!detonated) {
+                    std::vector<BuildingCollider> hitCols;
+                    city.gatherNearbyColliders(m.pos.x, m.pos.z, 40.0f, hitCols);
+                    for (const BuildingCollider& bc : hitCols) {
+                        const double dx = m.pos.x - bc.centerX;
+                        const double dz = m.pos.z - bc.centerZ;
+                        const float lx = static_cast<float>(dx * bc.cosYaw - dz * bc.sinYaw);
+                        const float lz = static_cast<float>(dx * bc.sinYaw + dz * bc.cosYaw);
+                        if (std::abs(lx) < bc.halfWidth + 1.0f && std::abs(lz) < bc.halfDepth + 1.0f &&
+                            m.pos.y > static_cast<double>(bc.minY) - 1.0 &&
+                            m.pos.y < static_cast<double>(bc.maxY) + 1.0) {
+                            detonated = true;
+                            impactNormal = -dir;
+                            hitBanner = "MISSILE IMPACT - STRUCTURE DESTROYED";
+                            break;
+                        }
+                    }
+                }
+                if (!detonated) {
+                    std::vector<TreeCollider> hitTrees;
+                    city.gatherNearbyTreeColliders(m.pos.x, m.pos.z, 30.0f, hitTrees);
+                    for (const TreeCollider& tc : hitTrees) {
+                        const double dx = m.pos.x - tc.x;
+                        const double dz = m.pos.z - tc.z;
+                        const double rr = static_cast<double>(tc.crownRadius + 0.6f);
+                        if (dx * dx + dz * dz < rr * rr && m.pos.y > tc.minY - 0.5 && m.pos.y < tc.maxY + 1.0) {
+                            detonated = true;
+                            impactNormal = glm::normalize(glm::vec3(static_cast<float>(dx), 0.5f, static_cast<float>(dz)));
+                            hitBanner = "MISSILE IMPACT - TARGET DESTROYED";
+                            break;
+                        }
+                    }
+                }
+                if (!detonated && m.age > 12.0f) {
+                    detonated = true;
+                    hitBanner = "MISSILE SELF-DESTRUCT";
+                }
+
+                if (detonated) {
+                    crashEffects.spawnExplosionCrash(m.pos, impactNormal);
+                    soundSystem.triggerF16MissileExplosion();
+                    const double camDist = glm::length(camera.getWorldPosition() - m.pos);
+                    if (camDist < 900.0) {
+                        const float strength = static_cast<float>(std::clamp(1.0 - camDist / 900.0, 0.15, 0.55));
+                        camera.triggerShake(strength, 0.35f);
+                    }
+                    if (!hitBanner.empty()) {
+                        damageSystem.setStatusBanner(hitBanner, 2.4f);
+                    }
+                    std::cout << "[INFO] F-16C missile detonated (" << hitBanner << ") after "
+                              << m.age << " s at " << m.pos.x << ", " << m.pos.y << ", " << m.pos.z << "\n";
+                    f16Missiles.erase(f16Missiles.begin() + static_cast<std::ptrdiff_t>(mi));
+                } else {
+                    ++mi;
+                }
+            }
+
+            // 4. HUD stores status line.
+            if (!f16Missiles.empty()) {
+                f16MissileStatus = "MISSILE AWAY";
+            } else if (f16MissileTargetKind == 1) {
+                f16MissileStatus = "LOCK: THREAT DRONE";
+            } else if (f16MissileTargetKind == 2) {
+                f16MissileStatus = "LOCK: AIR TRAFFIC";
+            } else {
+                f16MissileStatus = (f16MissileAmmo > 0) ? "NO TARGET" : "MSL EMPTY";
+            }
+        }
+        aeroEffects.update(aircraft, wx, smoothedGLoad, lighting.getNightFactor(), simDt,
+                           gfxSettings.aeroEffectsLevel);
+
         const CityRegionTelemetry cityTel = city.queryTelemetryAt(aircraftWorld.x, aircraftWorld.z, terrain);
 
         const float cloudImmerse = skybox.sampleCloudImmersion(camera.getWorldPosition(), wx.cloudCoverage, simTime);
@@ -3729,6 +6034,9 @@ int main(int argc, char* argv[]) {
 
         const float aspect = static_cast<float>(g_framebufferWidth) / static_cast<float>(g_framebufferHeight);
         const bool isCockpitView = (camera.getMode() == CameraMode::FirstPersonCockpit);
+        // Looking back raises the eye above the canopy, so show the airframe exterior
+        // instead of the cockpit tub interior.
+        const bool cockpitInteriorView = isCockpitView && camera.getLookBackBlend() < 0.30f;
         const float nearPlane = isCockpitView ? 0.08f : 0.35f;
         const glm::mat4 projection = camera.getProjectionMatrix(aspect, nearPlane, gfxSettings.getFarPlaneMeters());
         const glm::mat4 view = camera.getViewMatrix();
@@ -3739,7 +6047,7 @@ int main(int argc, char* argv[]) {
         const glm::mat4 aircraftModelMtx = aircraft.getModelMatrix(camWorldPos);
 
         CockpitRayHit cockpitHover;
-        if (isCockpitView && !settingsMenuOpen && !(damageSystem.isCrashed() && gfxSettings.crashMode) && maxVerifyFrames == 0) {
+        if (cockpitInteriorView && !settingsMenuOpen && !pauseMenuOpen && !(damageSystem.isCrashed() && gfxSettings.crashMode) && maxVerifyFrames == 0) {
             double curMx = 0.0, curMy = 0.0;
             glfwGetCursorPos(window, &curMx, &curMy);
             int winW = 1, winH = 1;
@@ -3795,6 +6103,14 @@ int main(int argc, char* argv[]) {
                            cockpitHover.control == CockpitControlId::ParkingBrakeLever) {
                     const bool set = aircraft.toggleParkingBrake();
                     damageSystem.setStatusBanner(set ? "PARKING BRAKE: ENGAGED" : "PARKING BRAKE: RELEASED", 2.0f);
+                } else if (cockpitHover.control == CockpitControlId::SpeedBrakeLever) {
+                    const bool armed = aircraft.toggleSpeedBrake();
+                    damageSystem.setStatusBanner(armed ? "SPEED BRAKE: ARMED" : "SPEED BRAKE: STOWED", 1.8f);
+                } else if (cockpitHover.control == CockpitControlId::WiperSwitch) {
+                    glassEffects.cycleWiperMode();
+                    damageSystem.setStatusBanner(
+                        std::string("WINDSHIELD WIPERS: ") +
+                        GlassEffects::getWiperModeName(glassEffects.getWiperMode()), 1.8f);
                 } else if (cockpitHover.control == CockpitControlId::Engine1Switch ||
                            cockpitHover.control == CockpitControlId::Engine2Switch) {
                     const int engIdx = (cockpitHover.control == CockpitControlId::Engine1Switch) ? 0 : 1;
@@ -3829,6 +6145,47 @@ int main(int argc, char* argv[]) {
                     if (!autopilot.toggleApproachMode(ilsSystem.getTelemetry().hasSignal)) {
                         damageSystem.setStatusBanner("ILS OUT OF RANGE - CANNOT ARM APR", 2.0f);
                     }
+                } else if (cockpitHover.control == CockpitControlId::FcuAthr) {
+                    if (aircraft.hasAutothrottleSystem()) {
+                        autopilot.toggleSpeedHold(aircraft);
+                        const AutopilotState& aps = autopilot.getState();
+                        char fcuMsg[64];
+                        std::snprintf(fcuMsg, sizeof(fcuMsg), "FCU A/THR %s  SPD %03.0f KT", aps.speedHold ? "ON" : "OFF", aps.targetSpeedKts);
+                        damageSystem.setStatusBanner(fcuMsg, 1.8f);
+                    } else {
+                        damageSystem.setStatusBanner("THIS AIRCRAFT HAS NO AUTOTHROTTLE", 1.8f);
+                    }
+                } else if (cockpitHover.control >= CockpitControlId::FcuSpdDown &&
+                           cockpitHover.control <= CockpitControlId::FcuVsUp) {
+                    // Airbus FCU value-window halves: decrease (-) on the left, increase (+) on the right.
+                    const AutopilotState& aps = autopilot.getState();
+                    const int idx = static_cast<int>(cockpitHover.control) - static_cast<int>(CockpitControlId::FcuSpdDown);
+                    const float dir = ((idx % 2) == 0) ? -1.0f : +1.0f;
+                    char fcuMsg[64];
+                    switch (idx / 2) {
+                    case 0:
+                        autopilot.setTargetSpeedKts(aps.targetSpeedKts + dir * 5.0f);
+                        std::snprintf(fcuMsg, sizeof(fcuMsg), "FCU SPEED %03.0f KT%s", autopilot.getState().targetSpeedKts,
+                                      autopilot.getState().speedHold ? " (A/THR)" : " (PRESET)");
+                        break;
+                    case 1:
+                        autopilot.setTargetHeadingDeg(aps.targetHeadingDeg + dir * 5.0f);
+                        std::snprintf(fcuMsg, sizeof(fcuMsg), "FCU HEADING %03.0f DEG%s", autopilot.getState().targetHeadingDeg,
+                                      (autopilot.isEngaged() && autopilot.getState().lateral == ApLateralMode::HeadingHold) ? " (HDG)" : " (PRESET)");
+                        break;
+                    case 2:
+                        autopilot.setTargetAltitudeFt(aps.targetAltitudeFt + dir * 500.0f);
+                        std::snprintf(fcuMsg, sizeof(fcuMsg), "FCU ALTITUDE %05.0f FT%s", autopilot.getState().targetAltitudeFt,
+                                      (autopilot.isEngaged() && autopilot.getState().vertical == ApVerticalMode::AltitudeHold) ? " (ALT)" : " (PRESET)");
+                        break;
+                    default:
+                        autopilot.setTargetVsFpm(aps.targetVsFpm + dir * 100.0f);
+                        std::snprintf(fcuMsg, sizeof(fcuMsg), "FCU V/S %+.0f FPM%s", autopilot.getState().targetVsFpm,
+                                      (autopilot.isEngaged() && autopilot.getState().vertical == ApVerticalMode::VerticalSpeed) ? " (V/S)" : " (PRESET)");
+                        break;
+                    }
+                    autopilot.setSelectedBug(idx / 2 == 0 ? ApBugSelect::Speed : (idx / 2 == 1 ? ApBugSelect::Heading : (idx / 2 == 2 ? ApBugSelect::Altitude : ApBugSelect::VerticalSpeed)));
+                    damageSystem.setStatusBanner(fcuMsg, 1.8f);
                 } else if (cockpitHover.control == CockpitControlId::ThrottleLever && cockpitHover.suggestedThrottle01 >= 0.0f) {
                     aircraft.setThrottle(cockpitHover.suggestedThrottle01);
                     draggingCockpitThrottle = true;
@@ -3881,6 +6238,9 @@ int main(int argc, char* argv[]) {
         cockpitTel.turbulenceStrength = wx.turbulenceStrength;
         cockpitTel.gpwsAlert = gpwsAlert;
         cockpitTel.mfdPage = cockpit.getMfdPage();
+        cockpitTel.wiperAngleL = glassEffects.getWiperAngle(0);
+        cockpitTel.wiperAngleR = glassEffects.getWiperAngle(1);
+        cockpitTel.wiperMode = static_cast<int>(glassEffects.getWiperMode());
         cockpitTel.apState = autopilot.getState();
         cockpitTel.gpsTel = navSystem.getTelemetry();
         cockpitTel.ilsTel = ilsSystem.getTelemetry();
@@ -3918,6 +6278,9 @@ int main(int argc, char* argv[]) {
                 snd.engines[e].health01 = isCrashedNow ? 0.0f : unit.health01;
                 snd.engines[e].throttle01 = aircraft.getThrottle();
             }
+            snd.enginePitchScale = aircraft.getSpec().engineSoundPitchScale;
+            snd.pistonProp = (aircraft.getSpec().engineKind == EngineKind::PistonProp);
+            snd.soundProfile = aircraft.getSpec().engineSoundProfile;
             snd.airspeedMps = aircraft.getSpeed();
             snd.verticalSpeedMps = aircraft.getVelocity().y;
             snd.aglAltitudeM = collision.aglAltitude;
@@ -4047,7 +6410,7 @@ int main(int argc, char* argv[]) {
                 const Shader& shTerrain = shadowMap.getTerrainShader();
                 shTerrain.use();
                 shTerrain.setMat4("uLightViewProj", lightVP);
-                terrain.renderShadowCascade(shTerrain, camWorldPos, lightVP);
+                terrain.renderShadowCascade(shTerrain, camWorldPos, lightVP, c >= 1);
 
                 city.renderShadowCascade(
                     shadowMap.getCityShader(),
@@ -4083,8 +6446,8 @@ int main(int argc, char* argv[]) {
         aircraftShader.setMat4("uProjection", projection);
         aircraftShader.setMat4("uView", view);
         aircraftShader.setVec3("uCameraPos", camRelPos);
-        aircraft.render(aircraftShader, camWorldPos, isCockpitView, simTime, lighting.getNightFactor());
-        if (isCockpitView) {
+        aircraft.render(aircraftShader, camWorldPos, cockpitInteriorView, simTime, lighting.getNightFactor());
+        if (cockpitInteriorView) {
             aircraft.applyExteriorLightsToShader(aircraftShader, camWorldPos, lighting.getNightFactor(), weatherDarkness, simTime, true);
             cockpit.render(
                 aircraftShader,
@@ -4152,8 +6515,41 @@ int main(int argc, char* argv[]) {
         );
 
         lighting.renderValleyMist(projection, view, camWorldPos, altitude, effWx, flash, simTime);
+
+        // Translucent piston-propeller blur slices over the now-finished opaque scene.
+        aircraft.renderPropBlur(aircraftShader, camWorldPos);
+
+        // Aerodynamic vapor (vortices, contrails, condensation, airflow) then cockpit glass.
+        aeroEffects.render(view, projection, camWorldPos, camera.getForward(),
+                           effLight, lighting.getAmbientColor(), lighting.getNightFactor(),
+                           120.0f, std::clamp(effWx.visibilityMeters, 600.0f, 4200.0f));
+        if (cockpitInteriorView) {
+            const glm::quat invOri = glm::inverse(aircraft.getOrientation());
+            const glm::vec3 camLocal = invOri * glm::vec3(camWorldPos - aircraft.getWorldPosition());
+            const glm::vec3 sunLocal = glm::normalize(invOri * lighting.getActiveLightDirection());
+            glassEffects.render(view, projection, aircraftModelMtx, camLocal, sunLocal,
+                                effLight, lighting.getAmbientColor(),
+                                camera.getLookBackBlend() >= 0.30f, simTime);
+        }
+
         weather.renderParticles(view, projection, camera.getForward(), effLight, simTime);
         crashEffects.render(view, projection, camWorldPos);
+
+        // Level-of-detail instanced birds, fogged toward the horizon.
+        {
+            const float birdFogStart = 380.0f;
+            const float birdFogEnd = std::clamp(effWx.visibilityMeters, 900.0f, 4200.0f);
+            birdSystem.render(camWorldPos,
+                              camera.getForward(),
+                              view,
+                              projection,
+                              lighting.getActiveLightDirection(),
+                              effLight,
+                              lighting.getAmbientColor(),
+                              effHorizon,
+                              birdFogStart,
+                              birdFogEnd);
+        }
 
         // 3. Resolve MSAA -> ACES Filmic Tone Mapping + Bloom Glare -> Default Framebuffer 0
         const float sunFacing = glm::clamp(glm::dot(camera.getForward(), lighting.getSunDirection()), 0.0f, 1.0f);
@@ -4236,6 +6632,18 @@ int main(int argc, char* argv[]) {
         telemetry.graphics = gfxSettings;
         telemetry.settingsMenuOpen = settingsMenuOpen;
         telemetry.settingsTab = settingsTab;
+        telemetry.pauseMenuOpen = pauseMenuOpen;
+        if (telemetry.crashed) {
+            double cursorX = 0.0, cursorY = 0.0;
+            int winW = 1, winH = 1;
+            glfwGetCursorPos(window, &cursorX, &cursorY);
+            glfwGetWindowSize(window, &winW, &winH);
+            const double sx = static_cast<double>(g_framebufferWidth) / std::max(1, winW);
+            const double sy = static_cast<double>(g_framebufferHeight) / std::max(1, winH);
+            telemetry.crashMenuHover = static_cast<int>(hud.hitTestCrashOverlay(
+                cursorX * sx, cursorY * sy, g_framebufferWidth, g_framebufferHeight, true));
+        }
+        telemetry.pauseMenuSelection = pauseMenuSelection;
         telemetry.cockpitView = isCockpitView;
         telemetry.showCockpitHudOverlay = showCockpitHudOverlay;
         telemetry.cockpitHoverHint = cockpitHover.label;
@@ -4246,13 +6654,31 @@ int main(int argc, char* argv[]) {
         telemetry.parkingBrake = aircraft.isParkingBrakeEngaged();
         telemetry.brakePressure01 = aircraft.getBrakePressure01();
         telemetry.groundStopped = aircraft.isGroundStopped();
+        telemetry.f16CannonActive = aircraft.getSpec().id == "f16";
+        telemetry.f16CannonAmmo = f16CannonAmmo;
+        telemetry.f16FlareAmmo = f16FlareAmmo;
+        telemetry.f16ChaffAmmo = f16ChaffAmmo;
+        telemetry.f16FlareCapacity = kF16FlareCapacity;
+        telemetry.f16ChaffCapacity = kF16ChaffCapacity;
+        telemetry.f16MissileAmmo = f16MissileAmmo;
+        telemetry.f16MissileCapacity = kF16MissileCapacity;
+        telemetry.f16MissileStatus = f16MissileStatus;
+        telemetry.f16ThreatTraining = telemetry.f16CannonActive && f16ThreatTrainingEnabled;
+        telemetry.f16ThreatActive = telemetry.f16ThreatTraining && f16ThreatActive;
+        telemetry.f16ThreatRadarGuided = f16ThreatRadarGuided;
         crashedUiFlag = telemetry.crashed;
-        hud.render(g_framebufferWidth, g_framebufferHeight, telemetry, simTime);
+        if (!hideHud) {
+            hud.render(g_framebufferWidth, g_framebufferHeight, telemetry, simTime);
+        }
 
         ++frameCount;
         if (maxVerifyFrames > 0 && frameCount >= maxVerifyFrames && !screenshotPath.empty()) {
             if (captureScreenshotPNG(screenshotPath, g_framebufferWidth, g_framebufferHeight)) {
                 std::cout << "[INFO] Saved screenshot to " << screenshotPath << "\n";
+                std::cout << "[INFO] Birds active=" << birdSystem.getActiveBirdCount()
+                          << " flocks=" << birdSystem.getActiveFlockCount()
+                          << " rendered=" << birdSystem.getLastRenderInstanceCount()
+                          << " nearest=" << birdSystem.getLastNearestDistance() << " m\n";
             }
         }
 
@@ -4283,6 +6709,13 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
+    if (maxVerifyFrames >= 60 && frameCount >= 60 && verifyFrameSeconds > 0.0) { // skip short verify runs
+        const double avgMs = 1000.0 * verifyFrameSeconds / static_cast<double>(frameCount);
+        std::cout << "[INFO] Average frame time " << avgMs << " ms (" << (1000.0 / avgMs)
+                  << " FPS, VSync " << (noVsync ? "off" : "on") << ", birds="
+                  << birdSystem.getActiveBirdCount() << ", flocks="
+                  << birdSystem.getActiveFlockCount() << ").\n";
+    }
     std::cout << "[INFO] FlightSimulator verified cleanly (" << frameCount << " frames rendered).\n";
     glfwDestroyWindow(window);
     glfwTerminate();

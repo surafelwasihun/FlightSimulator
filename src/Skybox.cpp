@@ -121,6 +121,19 @@ bool Skybox::loadCubemap(const std::array<std::string, 6>& facePaths) {
     return allLoaded;
 }
 
+namespace {
+// Linear-space copies of the sRGB sky colours, computed once per draw instead of per pixel.
+glm::vec3 skySrgbToLinear(const glm::vec3& srgb) {
+    return glm::vec3(std::pow(std::max(srgb.r, 0.0f), 2.2f),
+                     std::pow(std::max(srgb.g, 0.0f), 2.2f),
+                     std::pow(std::max(srgb.b, 0.0f), 2.2f));
+}
+glm::vec3 skySunColorLinear(const glm::vec3& sunColor) {
+    return skySrgbToLinear(glm::min(sunColor, glm::vec3(1.0f))) *
+           std::max(std::max(sunColor.r, std::max(sunColor.g, sunColor.b)), 1.0f);
+}
+} // namespace
+
 void Skybox::render(const Shader& shader,
                     const glm::mat4& view,
                     const glm::mat4& projection,
@@ -154,6 +167,9 @@ void Skybox::render(const Shader& shader,
     shader.setVec3("uSunColor", sunColor);
     shader.setVec3("uSkyZenithColor", skyZenith);
     shader.setVec3("uSkyHorizonColor", skyHorizon);
+    shader.setVec3("uSunColorLin", skySunColorLinear(sunColor));
+    shader.setVec3("uSkyHorizonColorLin", skySrgbToLinear(skyHorizon));
+    shader.setVec3("uSkyZenithColorLin", skySrgbToLinear(skyZenith));
     shader.setFloat("uStarVisibility", starVisibility);
     shader.setFloat("uNightFactor", nightFactor);
     shader.setFloat("uCloudCoverage", cloudCoverage);
@@ -297,6 +313,9 @@ void Skybox::renderClouds(const glm::mat4& view,
     m_cloudShader.setVec3("uSunColor", sunColor);
     m_cloudShader.setVec3("uSkyHorizonColor", skyHorizon);
     m_cloudShader.setVec3("uSkyZenithColor", skyZenith);
+    m_cloudShader.setVec3("uSunColorLin", skySunColorLinear(sunColor));
+    m_cloudShader.setVec3("uSkyHorizonColorLin", skySrgbToLinear(skyHorizon));
+    m_cloudShader.setVec3("uSkyZenithColorLin", skySrgbToLinear(skyZenith));
     m_cloudShader.setFloat("uCloudDarkness", cloudDarkness);
     m_cloudShader.setFloat("uNightFactor", nightFactor);
     m_cloudShader.setFloat("uLightningFlash", lightningFlash);

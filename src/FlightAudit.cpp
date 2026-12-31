@@ -1482,6 +1482,1752 @@ bool runFullIntegrationAudit(Terrain& terrain, City& city, const std::string& /*
     return log.failed == 0;
 }
 
+bool runA320Verification(Terrain& terrain, City& city) {
+    AuditLog log;
+    std::cout << "\n==================== AIRBUS A320NEO AIRCRAFT-SPECIFIC VERIFICATION ====================\n";
+
+    const AircraftEntry* entry = AircraftCatalog::find("a320");
+    if (!entry || !entry->modelAvailable) {
+        std::cerr << "[A320 Verify] A320neo catalog entry or model is missing.\n";
+        return false;
+    }
+    const AircraftSpec spec = entry->spec;
+    const float rwYFallback = terrain.getHeightAt(1800.0, -240.0) + 0.10f;
+    terrain.update(1800.0, -300.0, glm::vec3(1.0f, 0.0f, 0.0f), true);
+    city.update(1800.0, -300.0, glm::vec3(1.0f, 0.0f, 0.0f), terrain, 0.0f, true);
+    float apronY = 42.0f;
+    const SurfaceType apronSurf = city.classifySurfaceAt(1800.0, -450.0, terrain, apronY);
+    const RunwayDescriptor haabRw = city.queryNearestRunway(2000.0, -240.0, terrain);
+    const float rwY = haabRw.valid ? haabRw.surfaceY : rwYFallback;
+
+    // Step helper: optional world collision + damage processing (keeps grounded state honest).
+    auto stepAir = [](Aircraft& p, const FlightControlInput& in, int steps) {
+        for (int i = 0; i < steps; ++i) p.update(in, 0.05f);
+    };
+    auto stepWorld = [&](Aircraft& p, DamageSystem& d, const FlightControlInput& in, int steps) {
+        for (int i = 0; i < steps; ++i) {
+            p.update(in, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            d.processFrame(col, p, true, 0.05f);
+        }
+    };
+
+    // 01. Catalog spec + real A320neo OBJ model
+    {
+        Aircraft p;
+        p.applySpec(spec, true);
+        const bool loaded = p.loadModel(spec.modelPath);
+        const bool ok = loaded && p.hasModel() && p.getTriangleCount() > 40000 && p.getSectionCount() >= 18 &&
+                        spec.engineCount == 2 && spec.engineKind == EngineKind::Turbofan &&
+                        spec.cockpitStyle == CockpitStyle::Airbus && spec.retractableGear && spec.flaps &&
+                        spec.autopilot && spec.autothrottle && spec.ils && spec.gpws &&
+                        std::abs(spec.maxSpeedMps - 248.0f) < 0.1f && std::abs(spec.massKg - 70000.0f) < 1.0f;
+        log.record("A320-01-SpecModel", ok,
+                   "spec id='" + spec.id + "' model=" + std::to_string(p.getTriangleCount()) + " tris, " +
+                       std::to_string(p.getSectionCount()) + " material sections, 2 turbofans, style=Airbus, max " +
+                       std::to_string(static_cast<int>(spec.maxSpeedMps)) + " m/s, mass " +
+                       std::to_string(static_cast<int>(spec.massKg)) + " kg");
+    }
+
+    // 02. Engine startup (left, then right) on the HAAB apron
+    {
+        Aircraft p;
+        p.applySpec(spec, true);
+        DamageSystem d;
+        p.resetEnginesAndFuel(false, 0.0f);
+        p.setGearDown(true, true);
+        p.setFlapNotch(0, true, true);
+        p.setSpeed(0.0f, false);
+        p.setOrientation(glm::angleAxis(-glm::radians(180.0f), glm::vec3(0.0f, 1.0f, 0.0f)));
+        p.setPosition(glm::dvec3(1800.0, static_cast<double>(apronY) + 1.12, -450.0));
+        d.markParkedOnGround();
+        const float fuel0 = p.getFuelKg();
+        const bool cold = p.getRunningEngineCount() == 0 && apronSurf == SurfaceType::AirportApron;
+        const bool leftCmd = p.commandEngineStart(0);
+        stepWorld(p, d, FlightControlInput{}, 50);
+        const bool leftOnly = leftCmd && p.getEngine(0).state == EngineLifecycleState::Running &&
+                              p.getEngine(1).state == EngineLifecycleState::Off && p.getRunningEngineCount() == 1;
+        const bool rightCmd = p.commandEngineStart(1);
+        stepWorld(p, d, FlightControlInput{}, 50);
+        const bool bothRun = rightCmd && p.getRunningEngineCount() == 2 &&
+                             p.getEngine(0).state == EngineLifecycleState::Running &&
+                             p.getEngine(1).state == EngineLifecycleState::Running;
+        const bool fuelBurn = p.getFuelKg() < fuel0 && p.getFuelFlowKgPerHr() > 0.0f;
+        log.record("A320-02-EngineStart", cold && leftOnly && bothRun && fuelBurn && d.getHealthPercent() >= 99.9f,
+                   "cold=" + std::to_string(cold) + " leftOnly=" + std::to_string(leftOnly) + " bothRun=" +
+                       std::to_string(bothRun) + " spool=" + std::to_string(p.getEngine(0).spool01) + " fuelBurn=" +
+                       std::to_string(fuelBurn) + " fuel=" + std::to_string(static_cast<int>(p.getFuelKg())) + " kg");
+    }
+
+    // 03. Throttle response on HAAB RWY 07R
+    {
+        terrain.update(1400.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), true);
+        city.update(1400.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), terrain, 0.0f, true);
+        Aircraft p;
+        p.applySpec(spec, true);
+        DamageSystem d;
+        p.resetEnginesAndFuel(true, 0.95f);
+        p.setGearDown(true, true);
+        p.setParkingBrake(false);
+        p.setFlapNotch(0, true, true);
+        p.setSpeed(0.0f, false);
+        p.setOrientation(glm::angleAxis(-glm::radians(90.0f), glm::vec3(0.0f, 1.0f, 0.0f)));
+        p.setPosition(glm::dvec3(1230.0, static_cast<double>(rwY) + 1.12, -240.0));
+        d.markParkedOnGround();
+        p.setThrottle(0.0f);
+        stepWorld(p, d, FlightControlInput{}, 20);
+        const float idleSpeed = p.getSpeed();
+        const float idleFlow = p.getFuelFlowKgPerHr();
+        p.setThrottle(0.55f);
+        stepWorld(p, d, FlightControlInput{}, 60);
+        const float halfSpeed = p.getSpeed();
+        const float halfFlow = p.getFuelFlowKgPerHr();
+        p.setThrottle(1.0f);
+        stepWorld(p, d, FlightControlInput{}, 60);
+        const float fullSpeed = p.getSpeed();
+        const float fullFlow = p.getFuelFlowKgPerHr();
+        const bool ok = idleSpeed < 1.0f && halfSpeed > idleSpeed + 1.0f && fullSpeed > halfSpeed + 2.0f &&
+                        halfFlow > idleFlow * 1.1f && fullFlow > halfFlow * 1.2f && d.getHealthPercent() >= 99.9f;
+        log.record("A320-03-Throttle", ok,
+                   "idle " + std::to_string(idleSpeed) + " -> 55% " + std::to_string(halfSpeed) + " -> 100% " +
+                       std::to_string(fullSpeed) + " m/s; fuel flow " + std::to_string(static_cast<int>(idleFlow)) + " / " +
+                       std::to_string(static_cast<int>(halfFlow)) + " / " + std::to_string(static_cast<int>(fullFlow)) + " kg/h");
+    }
+
+    // 04. Landing gear retract + extend
+    {
+        Aircraft p;
+        p.applySpec(spec, true);
+        p.resetEnginesAndFuel(true, 0.85f);
+        p.setGearDown(true, true);
+        p.setPosition(glm::dvec3(0.0, 900.0, 0.0));
+        p.setOrientation(glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
+        p.setSpeed(115.0f, true);
+        const bool startDown = p.getGearDeploymentState() == GearDeploymentState::Down;
+        p.toggleGear();
+        bool sawMoving = false;
+        for (int i = 0; i < 90 && p.getGearDeploymentState() != GearDeploymentState::Up; ++i) {
+            if (p.getGearDeploymentState() == GearDeploymentState::Moving) sawMoving = true;
+            p.update(FlightControlInput{}, 0.05f);
+        }
+        const bool retracted = sawMoving && p.getGearDeploymentState() == GearDeploymentState::Up && !p.isGearDown();
+        p.toggleGear();
+        bool sawMoving2 = false;
+        for (int i = 0; i < 90 && p.getGearDeploymentState() != GearDeploymentState::Down; ++i) {
+            if (p.getGearDeploymentState() == GearDeploymentState::Moving) sawMoving2 = true;
+            p.update(FlightControlInput{}, 0.05f);
+        }
+        const bool extended = sawMoving2 && p.getGearDeploymentState() == GearDeploymentState::Down && p.isGearDown();
+        log.record("A320-04-Gear", startDown && retracted && extended,
+                   "down=" + std::to_string(startDown) + " retract=" + std::to_string(retracted) +
+                       " extend=" + std::to_string(extended) + " progress=" + std::to_string(p.getGearDeployProgress()));
+    }
+
+    // 05. All four flap notches + overspeed protection
+    {
+        Aircraft p;
+        p.applySpec(spec, true);
+        p.resetEnginesAndFuel(true, 0.80f);
+        p.setGearDown(true, true);
+        p.setPosition(glm::dvec3(0.0, 800.0, 0.0));
+        p.setOrientation(glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
+        p.setFlapNotch(0, true, true);
+        p.setSpeed(72.0f, true);
+        std::string angles = "0";
+        bool flapOk = true;
+        float prevAngle = 0.0f;
+        for (int n = 1; n <= 3; ++n) {
+            const bool accepted = p.setFlapNotch(n, false, false);
+            for (int i = 0; i < 80; ++i) p.update(FlightControlInput{}, 0.05f);
+            const float a = p.getFlapAngleDegrees();
+            angles += " -> " + std::to_string(static_cast<int>(std::lround(a)));
+            flapOk = flapOk && accepted && p.getFlapNotch() == n && a > prevAngle + 4.0f &&
+                     std::abs(a - p.getTargetFlapDegrees()) < 1.5f;
+            prevAngle = a;
+        }
+        // Overspeed block: high speed retract to 0, then request notch 3 (must be blocked)
+        const float vfe3 = Aircraft::getFlapMaxSafeSpeedMps(3);
+        p.setSpeed(vfe3 + 30.0f, true);
+        p.setFlapNotch(0, false, false);
+        for (int i = 0; i < 120; ++i) p.update(FlightControlInput{}, 0.05f);
+        const bool notch0 = p.getFlapNotch() == 0;
+        const bool req = p.setFlapNotch(3, false, false);
+        const bool blocked = !req || p.getFlapNotch() == 0;
+        for (int i = 0; i < 20; ++i) p.update(FlightControlInput{}, 0.05f);
+        const bool stayed = p.getFlapNotch() == 0;
+        log.record("A320-05-Flaps", flapOk && notch0 && blocked && stayed,
+                   "notches 0->1->2->3 angles " + angles + " deg; VFE3=" +
+                       std::to_string(static_cast<int>(vfe3)) + " m/s; overspeed block=" + std::to_string(blocked && stayed));
+    }
+
+    // 06. Ailerons, elevator and rudder response (in flight)
+    {
+        Aircraft e;
+        e.applySpec(spec, true);
+        e.resetEnginesAndFuel(true, 0.85f);
+        e.setPosition(glm::dvec3(0.0, 700.0, 0.0));
+        e.setOrientation(glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
+        e.setSpeed(125.0f, true);
+        FlightControlInput pitchIn;
+        pitchIn.pitch = 0.65f;
+        stepAir(e, pitchIn, 6);
+        const float elevDefl = e.getElevatorDeflectionDeg();
+        stepAir(e, pitchIn, 24);
+        const float pitchGain = e.getPitchDegrees();
+        const bool elevOk = std::abs(elevDefl) > 2.0f && pitchGain > 3.0f;
+
+        Aircraft a;
+        a.applySpec(spec, true);
+        a.resetEnginesAndFuel(true, 0.85f);
+        a.setPosition(glm::dvec3(0.0, 700.0, 0.0));
+        a.setOrientation(glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
+        a.setSpeed(125.0f, true);
+        FlightControlInput rollIn;
+        rollIn.roll = 0.65f;
+        stepAir(a, rollIn, 6);
+        const float ailDefl = a.getAileronDeflectionDeg();
+        stepAir(a, rollIn, 24);
+        const float rollGain = a.getRollDegrees();
+        const bool aileronOk = std::abs(ailDefl) > 2.0f && std::abs(rollGain) > 6.0f;
+
+        Aircraft r;
+        r.applySpec(spec, true);
+        r.resetEnginesAndFuel(true, 0.85f);
+        r.setPosition(glm::dvec3(0.0, 700.0, 0.0));
+        r.setOrientation(glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
+        r.setSpeed(125.0f, true);
+        const float hdg0 = r.getHeadingDegrees();
+        FlightControlInput yawIn;
+        yawIn.yaw = 0.65f;
+        stepAir(r, yawIn, 6);
+        const float rudDefl = r.getRudderDeflectionDeg();
+        stepAir(r, yawIn, 24);
+        const float yawGain = angularDiffDeg(r.getHeadingDegrees(), hdg0);
+        const bool rudderOk = std::abs(rudDefl) > 2.0f && yawGain > 2.0f;
+
+        log.record("A320-06-Elevator", elevOk, "deflection " + std::to_string(elevDefl) + " deg -> pitch " +
+                                                    std::to_string(pitchGain) + " deg");
+        log.record("A320-07-Aileron", aileronOk, "deflection " + std::to_string(ailDefl) + " deg -> roll " +
+                                                     std::to_string(rollGain) + " deg");
+        log.record("A320-08-Rudder", rudderOk, "deflection " + std::to_string(rudDefl) + " deg -> heading change " +
+                                                    std::to_string(yawGain) + " deg");
+    }
+
+    // 09. Exterior + cockpit warning lights and telemetry
+    {
+        Aircraft p;
+        p.applySpec(spec, true);
+        DamageSystem d;
+        p.setGearDown(true, true);
+        p.resetEnginesAndFuel(true, 0.6f);
+        p.setPosition(glm::dvec3(1800.0, static_cast<double>(apronY) + 1.12, -450.0));
+        p.setSpeed(0.0f, false);
+        d.markParkedOnGround();
+        AircraftExteriorLights l{};
+        l.landingLights = false;
+        l.taxiLights = false;
+        l.parkingLights = false;
+        l.navLights = false;
+        l.strobeLights = false;
+        l.beaconLight = false;
+        p.setExteriorLights(l);
+        bool toggleOk = true;
+        // toggle*() returns the NEW state, so "on" checks the state and "off" checks its negation.
+        toggleOk = toggleOk && p.toggleLandingLights() && p.isLandingBeamActive();
+        toggleOk = toggleOk && !p.toggleLandingLights() && !p.isLandingBeamActive();
+        toggleOk = toggleOk && p.toggleLandingLights() && p.isLandingBeamActive();
+        toggleOk = toggleOk && p.toggleTaxiLights() && p.isTaxiBeamActive();
+        toggleOk = toggleOk && !p.toggleTaxiLights() && !p.isTaxiBeamActive();
+        toggleOk = toggleOk && p.toggleParkingLights() && p.getExteriorLights().parkingLights;
+        toggleOk = toggleOk && p.toggleNavLights() && p.getExteriorLights().navLights;
+        toggleOk = toggleOk && p.toggleStrobeLights() && p.getExteriorLights().strobeLights;
+        toggleOk = toggleOk && p.toggleBeaconLight() && p.getExteriorLights().beaconLight;
+        const AircraftExteriorLights& fin = p.getExteriorLights();
+        const bool finalState = fin.landingLights && !fin.taxiLights && fin.parkingLights && fin.navLights && fin.strobeLights && fin.beaconLight;
+        float strobeMax = 0.0f, strobeMin = 10.0f;
+        int strobeBright = 0;
+        float beaconMax = 0.0f, beaconMin = 10.0f;
+        for (int s = 0; s < 200; ++s) {
+            const float t = static_cast<float>(s) * 0.02f;
+            const float sf = Aircraft::computeStrobeFlash(t);
+            const float bp = Aircraft::computeBeaconPulse(t);
+            strobeMax = std::max(strobeMax, sf);
+            strobeMin = std::min(strobeMin, sf);
+            if (sf > 0.5f) ++strobeBright;
+            beaconMax = std::max(beaconMax, bp);
+            beaconMin = std::min(beaconMin, bp);
+        }
+        const bool pulseOk = strobeMax > 0.85f && strobeMin < 0.01f && strobeBright > 4 && strobeBright < 60 &&
+                             beaconMax > 0.85f && beaconMin < 0.15f;
+        CockpitTelemetry ct = Cockpit::buildTelemetry(p, FlightControlInput{}, d, 0.0f, false, false, true, 0.0f, 0.0f, 0.0f, 0.7f, false);
+        const bool telOk = ct.cockpitStyle == CockpitStyle::Airbus && ct.engineCount == 2 &&
+                           ct.extLights.landingLights && ct.extLights.taxiLights == fin.taxiLights &&
+                           ct.extLights.parkingLights && ct.extLights.navLights && ct.extLights.strobeLights && ct.extLights.beaconLight;
+        log.record("A320-09-Lights", toggleOk && finalState && pulseOk && telOk,
+                   "6 light circuits toggle=" + std::to_string(toggleOk) + " final=" + std::to_string(finalState) +
+                       " pulse=" + std::to_string(pulseOk) + " tel=" + std::to_string(telOk) + " [L=" +
+                       std::to_string(ct.extLights.landingLights) + " T=" + std::to_string(ct.extLights.taxiLights) +
+                       " P=" + std::to_string(ct.extLights.parkingLights) + " N=" + std::to_string(ct.extLights.navLights) +
+                       " S=" + std::to_string(ct.extLights.strobeLights) + " B=" + std::to_string(ct.extLights.beaconLight) +
+                       " engines=" + std::to_string(ct.engineCount) + " style=" + std::to_string(static_cast<int>(ct.cockpitStyle)) +
+                       "]; strobe flash " + std::to_string(strobeBright) + "/200; beacon [" +
+                       std::to_string(beaconMin) + ".." + std::to_string(beaconMax) + "]");
+    }
+
+    // 10. Autopilot / FCU targets: HDG + V/S + SPEED capture, ALT hold, manual override, bug adjust
+    {
+        Aircraft p;
+        DamageSystem d;
+        Autopilot ap;
+        p.applySpec(spec, true);
+        p.resetEnginesAndFuel(true, 0.90f);
+        p.setGearDown(false, true);
+        p.setPosition(glm::dvec3(0.0, 700.0, 0.0));
+        p.setOrientation(glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
+        p.setSpeed(118.0f, true);
+        ap.reset(p);
+        ap.setMaster(true, p);
+        ap.toggleSpeedHold(p);
+        ap.setTargetSpeedKts(205.0f);
+        ap.setTargetHeadingDeg(35.0f);
+        ap.toggleVerticalSpeedHold();
+        ap.setTargetVsFpm(1000.0f);
+        bool disc = false, emerg = false;
+        for (int i = 0; i < 500; ++i) {
+            const FlightControlInput cmd = ap.update(p, FlightControlInput{}, d, true, false, 700.0f, ApGuidanceSignals{}, 0.05f, disc, emerg);
+            p.update(cmd, 0.05f);
+        }
+        const float vsFpm = p.getVelocity().y * 196.85f;
+        const float spdKts = p.getSpeed() * 1.94384f;
+        const float hdgErr = angularDiffDeg(p.getHeadingDegrees(), 35.0f);
+        const bool fcuTargets = ap.getState().targetSpeedKts == 205.0f && ap.getState().targetHeadingDeg == 35.0f &&
+                                ap.getState().targetAltitudeFt == 3000.0f && ap.getState().targetVsFpm == 1000.0f;
+        const bool capture = ap.isEngaged() && ap.getState().lateral == ApLateralMode::HeadingHold &&
+                             ap.getState().vertical == ApVerticalMode::VerticalSpeed && hdgErr < 8.0f &&
+                             std::abs(vsFpm - 1000.0f) < 300.0f && std::abs(spdKts - 205.0f) < 16.0f;
+        log.record("A320-10-ApHdgVsSpd", capture,
+                   "hdg " + std::to_string(p.getHeadingDegrees()) + " (target 035, err " + std::to_string(hdgErr) +
+                       " deg), V/S " + std::to_string(static_cast<int>(vsFpm)) + " fpm, speed " +
+                       std::to_string(static_cast<int>(spdKts)) + " kt");
+        // Altitude hold at 3500 ft
+        ap.setTargetAltitudeFt(3500.0f);
+        ap.toggleAltitudeHold(p);
+        ap.setTargetAltitudeFt(3500.0f);
+        for (int i = 0; i < 600; ++i) {
+            const FlightControlInput cmd = ap.update(p, FlightControlInput{}, d, true, false, 700.0f, ApGuidanceSignals{}, 0.05f, disc, emerg);
+            p.update(cmd, 0.05f);
+        }
+        const float altFt = static_cast<float>(p.getPosition().y) * 3.28084f;
+        const bool altHold = ap.isEngaged() && ap.getState().vertical == ApVerticalMode::AltitudeHold &&
+                             std::abs(altFt - 3500.0f) < 90.0f;
+        // Manual stick override disconnect + FCU bug adjustment
+        FlightControlInput stick;
+        stick.roll = 0.8f;
+        bool overrideDisc = false, overrideEmerg = false;
+        for (int i = 0; i < 4; ++i) {
+            disc = false;
+            emerg = false;
+            ap.update(p, stick, d, true, false, 700.0f, ApGuidanceSignals{}, 0.03f, disc, emerg);
+            if (disc) overrideDisc = true;
+            if (emerg) overrideEmerg = true;
+        }
+        const bool overrideOk = !ap.isEngaged() && overrideDisc && !overrideEmerg;
+        ap.reset(p);
+        ap.setTargetSpeedKts(240.0f);
+        ap.setTargetHeadingDeg(270.0f);
+        ap.setTargetAltitudeFt(5000.0f);
+        ap.setTargetVsFpm(-700.0f);
+        ap.setSelectedBug(ApBugSelect::Altitude);
+        ap.adjustSelectedBug(+1);
+        const bool fcuStepOk = std::abs(ap.getState().targetAltitudeFt - 5200.0f) < 0.1f &&
+                               ap.getState().targetSpeedKts == 240.0f && ap.getState().targetHeadingDeg == 270.0f &&
+                               ap.getState().targetVsFpm == -700.0f;
+        log.record("A320-11-ApAltHold", altHold, "altitude " + std::to_string(static_cast<int>(altFt)) + " ft (target 3500)");
+        log.record("A320-12-ApOverrideFcu", overrideOk && fcuStepOk,
+                   "manual override disconnect=" + std::to_string(overrideOk) + " FCU target set/step=" + std::to_string(fcuStepOk));
+    }
+
+    // 11. Takeoff, climb and cruise on HAAB RWY 07R
+    {
+        terrain.update(1600.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), true);
+        city.update(1600.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), terrain, 0.0f, true);
+        Aircraft p;
+        DamageSystem d;
+        Autopilot ap;
+        p.applySpec(spec, true);
+        p.resetEnginesAndFuel(true, 0.97f);
+        p.setGearDown(true, true);
+        p.setFlapNotch(1, true, true);
+        p.setParkingBrake(false);
+        p.setSpeed(0.0f, false);
+        p.setOrientation(glm::angleAxis(-glm::radians(90.0f), glm::vec3(0.0f, 1.0f, 0.0f)));
+        p.setPosition(glm::dvec3(1225.0, static_cast<double>(rwY) + 1.12, -240.0));
+        d.markParkedOnGround();
+        bool lifted = false;
+        float liftoffSpd = 0.0f;
+        float liftoffPitch = 0.0f;
+        float hGround = -1.0f;
+        for (int i = 0; i < 1200; ++i) {
+            const glm::dvec3 pos = p.getWorldPosition();
+            FlightControlInput in;
+            in.throttle = 1.0f;
+            if (d.isGrounded()) {
+                const float zCorr = std::clamp(static_cast<float>(-240.0 - pos.z) * 0.35f, -8.0f, 8.0f);
+                const float err = signedHeadingErrorDeg(90.0f + zCorr, p.getHeadingDegrees());
+                in.yaw = std::clamp(-err * 0.05f, -0.45f, 0.45f);
+            }
+            if (p.getSpeed() >= 0.70f * 74.0f) {
+                // Rotate to 11 deg pitch with the same pitch law the autopilot uses. The rotation
+                // starts shortly before Vr because the nose needs ~0.5 s to come up while the
+                // aircraft still accelerates, so wheels-off happens at about Vr.
+                const float cmdVs = 0.19f * p.getSpeed();
+                in.pitch = std::clamp((11.0f - p.getPitchDegrees()) * 0.075f + (cmdVs - p.getVelocity().y) * 0.024f -
+                                          glm::degrees(p.getPitchRate()) * 0.012f, -0.65f, 0.65f);
+            }
+            p.update(in, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            d.processFrame(col, p, true, 0.05f);
+            terrain.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), false);
+            city.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), terrain, 0.05f, false);
+            if (d.isCrashed()) break;
+            // Height above the runway datum; hGround is the settled ground-roll height.
+            const float hAboveRwy = static_cast<float>(p.getPosition().y) - rwY;
+            if (hGround < 0.0f) hGround = hAboveRwy;
+            if (!lifted && hAboveRwy > hGround + 1.0f) {
+                lifted = true;
+                liftoffSpd = p.getSpeed();
+                liftoffPitch = p.getPitchDegrees();
+            }
+            if (lifted && hAboveRwy > hGround + 12.0f) break;
+        }
+        // Gear up, flaps up, then automatic climb
+        p.toggleGear();
+        for (int i = 0; i < 100 && p.getGearDeploymentState() != GearDeploymentState::Up; ++i) p.update(FlightControlInput{}, 0.05f);
+        const bool gearClean = p.getGearDeploymentState() == GearDeploymentState::Up;
+        p.setFlapNotch(0, false, false);
+        ap.reset(p);
+        ap.setMaster(true, p);
+        ap.toggleSpeedHold(p);
+        ap.setTargetSpeedKts(205.0f);
+        ap.setTargetHeadingDeg(90.0f);
+        ap.toggleVerticalSpeedHold();
+        ap.setTargetVsFpm(2000.0f);
+        const float climbStartAlt = static_cast<float>(p.getPosition().y);
+        const float cruiseAltFt = 2500.0f;
+        const float cruiseAltM = cruiseAltFt * 0.3048f;
+        bool ad = false, ae = false;
+        float peakClimbFpm = 0.0f;
+        for (int i = 0; i < 2200; ++i) {
+            const float pAgl = static_cast<float>(p.getPosition().y) - static_cast<float>(terrain.getHeightAt(p.getWorldPosition().x, p.getWorldPosition().z));
+            const FlightControlInput cmd = ap.update(p, FlightControlInput{}, d, true, d.isGrounded(), pAgl, ApGuidanceSignals{}, 0.05f, ad, ae);
+            p.update(cmd, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            d.processFrame(col, p, true, 0.05f);
+            terrain.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), false);
+            city.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), terrain, 0.05f, false);
+            if (d.isCrashed()) break;
+            peakClimbFpm = std::max(peakClimbFpm, p.getVelocity().y * 196.85f);
+            if (static_cast<float>(p.getPosition().y) >= cruiseAltM - 12.0f) break;
+        }
+        const float climbGain = static_cast<float>(p.getPosition().y) - climbStartAlt;
+        const bool climbOk = lifted && gearClean && ap.isEngaged() && !d.isCrashed() && climbGain > 500.0f &&
+                             static_cast<float>(p.getPosition().y) >= cruiseAltM - 60.0f;
+        // Level cruise at 2500 ft, 205 kt for 30 s
+        ap.toggleAltitudeHold(p);
+        ap.setTargetAltitudeFt(cruiseAltFt);
+        float maxAltErr = 0.0f, minSpdKts = 999.0f, maxSpdKts = 0.0f;
+        for (int i = 0; i < 600; ++i) {
+            const float pAgl = static_cast<float>(p.getPosition().y) - terrain.getHeightAt(p.getWorldPosition().x, p.getWorldPosition().z);
+            const FlightControlInput cmd = ap.update(p, FlightControlInput{}, d, true, d.isGrounded(), pAgl, ApGuidanceSignals{}, 0.05f, ad, ae);
+            p.update(cmd, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            d.processFrame(col, p, true, 0.05f);
+            terrain.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), false);
+            city.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), terrain, 0.05f, false);
+            if (d.isCrashed()) break;
+            if (i > 250) {
+                maxAltErr = std::max(maxAltErr, std::abs(static_cast<float>(p.getPosition().y) * 3.28084f - cruiseAltFt));
+                const float kts = p.getSpeed() * 1.94384f;
+                minSpdKts = std::min(minSpdKts, kts);
+                maxSpdKts = std::max(maxSpdKts, kts);
+            }
+        }
+        const bool cruiseOk = ap.isEngaged() && !d.isCrashed() && maxAltErr < 90.0f && minSpdKts > 185.0f && maxSpdKts < 228.0f;
+        log.record("A320-13-TakeoffClimb", climbOk,
+                   "liftoff at " + std::to_string(liftoffSpd) + " m/s / " + std::to_string(liftoffPitch) +
+                       " deg; gear up=" + std::to_string(gearClean) + "; climb " + std::to_string(static_cast<int>(climbGain)) +
+                       " m at peak " + std::to_string(static_cast<int>(peakClimbFpm)) + " fpm");
+        log.record("A320-14-Cruise", cruiseOk,
+                   "2500 ft / 205 kt for 30 s: max alt error " + std::to_string(static_cast<int>(maxAltErr)) + " ft, speed " +
+                       std::to_string(static_cast<int>(minSpdKts)) + "-" + std::to_string(static_cast<int>(maxSpdKts)) + " kt");
+    }
+
+    // 12. ILS approach, gear/flap configuration, touchdown, rollout and shutdown at HAAB RWY 07R
+    {
+        terrain.update(1000.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), true);
+        city.update(1000.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), terrain, 0.0f, true);
+        Aircraft p;
+        DamageSystem d;
+        Autopilot ap;
+        IlsSystem ils;
+        p.applySpec(spec, true);
+        p.resetEnginesAndFuel(true, 0.70f);
+        p.setGearDown(false, true);
+        p.setFlapNotch(0, true, true);
+        p.setOrientation(glm::angleAxis(-glm::radians(76.0f), glm::vec3(0.0f, 1.0f, 0.0f)));
+        const float appStartX = -1100.0f;
+        const float appStartY = rwY + (1510.0f - appStartX) * std::tan(glm::radians(3.0f)) + 6.0f;
+        p.setPosition(glm::dvec3(static_cast<double>(appStartX), static_cast<double>(appStartY), -330.0));
+        p.setSpeed(102.0f, true);
+        ils.setPreset(1); // HAAB 07R
+        ils.update(p, terrain, city, appStartY - rwY);
+        ap.reset(p);
+        ap.setMaster(true, p);
+        ap.toggleSpeedHold(p);
+        ap.setTargetSpeedKts(145.0f);
+        const bool armed = ap.toggleApproachMode(ils.buildIlsGuidance().ilsLocValid);
+        bool locCaptured = false, gsCaptured = false, flapsFull = false, gearDown = false, touchdown = false, discOnTouch = false;
+        float touchZ = 0.0f, touchSpdKts = 0.0f;
+        for (int i = 0; i < 1800; ++i) {
+            const float dt = 0.05f;
+            const float curAgl = static_cast<float>(p.getPosition().y) - rwY;
+            ils.update(p, terrain, city, curAgl);
+            const IlsTelemetry& it = ils.getTelemetry();
+            if (it.locCaptured) locCaptured = true;
+            if (it.gsCaptured) gsCaptured = true;
+            if (p.getFlapNotch() < 1 && p.getSpeed() <= Aircraft::getFlapMaxSafeSpeedMps(1)) p.stepFlaps(+1);
+            if (p.getFlapNotch() < 2 && p.getSpeed() <= Aircraft::getFlapMaxSafeSpeedMps(2)) p.stepFlaps(+1);
+            if (p.getFlapNotch() < 3 && p.getSpeed() <= Aircraft::getFlapMaxSafeSpeedMps(3)) p.stepFlaps(+1);
+            if (p.getFlapNotch() == 3 && std::abs(p.getFlapAngleDegrees() - 30.0f) < 0.6f) flapsFull = true;
+            if (!p.isGearCommandedDown() && curAgl < 115.0f) p.toggleGear();
+            if (p.getGearDeploymentState() == GearDeploymentState::Down) gearDown = true;
+            bool disc = false, emerg = false;
+            FlightControlInput cmd = ap.update(p, FlightControlInput{}, d, true, d.isGrounded(), curAgl, ils.buildIlsGuidance(), dt, disc, emerg);
+            if (disc && d.isGrounded()) discOnTouch = true;
+            p.update(cmd, dt, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            d.processFrame(col, p, true, dt);
+            terrain.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), false);
+            city.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), terrain, dt, false);
+            if (d.isCrashed()) break;
+            if (d.isGrounded() && i > 10) {
+                touchdown = true;
+                touchZ = static_cast<float>(p.getWorldPosition().z);
+                touchSpdKts = d.getTouchdownSpeedKts();
+                const float postAgl = col.aglAltitude;
+                ap.update(p, FlightControlInput{}, d, true, d.isGrounded(), postAgl, ils.buildIlsGuidance(), dt, disc, emerg);
+                if (disc || !ap.isEngaged()) discOnTouch = true;
+                break;
+            }
+        }
+        const LandingOutcome touchOutcome = d.getLandingOutcome();
+        log.record("A320-15-IlsApproach", armed && locCaptured && gsCaptured && flapsFull && gearDown,
+                   "APR armed=" + std::to_string(armed) + " LOC=" + std::to_string(locCaptured) + " GS=" +
+                       std::to_string(gsCaptured) + " flaps30=" + std::to_string(flapsFull) + " gearDown=" + std::to_string(gearDown));
+        log.record("A320-16-Touchdown",
+                   touchdown && discOnTouch && touchOutcome == LandingOutcome::SuccessfulRunwayLanding &&
+                       std::abs(touchZ + 240.0f) < 22.0f,
+                   "touchdown z=" + std::to_string(static_cast<int>(touchZ)) + " (centerline -240), speed " +
+                       std::to_string(static_cast<int>(touchSpdKts)) + " kt, outcome=" +
+                       std::to_string(static_cast<int>(touchOutcome)) + " AP disconnect on touchdown=" + std::to_string(discOnTouch));
+        // Rollout braking, engine shutdown and parked stability check
+        bool stoppedOnRunway = false;
+        float preBrakeSpeed = 0.0f;
+        for (int i = 0; i < 420; ++i) {
+            FlightControlInput brk;
+            brk.throttle = (p.getThrottle() > 0.0f) ? -1.0f : 0.0f;
+            brk.brake = 1.0f;
+            p.update(brk, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            d.processFrame(col, p, true, 0.05f);
+            if (preBrakeSpeed == 0.0f && p.getSpeed() > 0.0f) preBrakeSpeed = p.getSpeed();
+            if (p.isGroundStopped() && p.getSpeed() == 0.0f && col.surfaceType == SurfaceType::AirportRunway) {
+                stoppedOnRunway = true;
+                break;
+            }
+        }
+        p.commandEngineShutdown(-1);
+        bool parkedSafe = true;
+        for (int i = 0; i < 90; ++i) {
+            p.update(FlightControlInput{}, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            if (col.verticalSinkRate > 0.25f || p.getSpeed() > 0.001f) parkedSafe = false;
+            d.processFrame(col, p, true, 0.05f);
+        }
+        const bool off = p.getEngine(0).state == EngineLifecycleState::Off && p.getEngine(1).state == EngineLifecycleState::Off;
+        log.record("A320-17-RolloutShutdown",
+                   stoppedOnRunway && parkedSafe && off && p.getFuelFlowKgPerHr() < 0.01f &&
+                       d.getHealthPercent() >= 99.9f && d.getGearStatus() == GearStatus::Intact && !d.isCrashed() &&
+                       d.getLandingOutcome() == LandingOutcome::SuccessfulRunwayLanding,
+                   "braked " + std::to_string(static_cast<int>(preBrakeSpeed)) + " m/s to 0 on RWY 07R, engines OFF, 4.5 s parked stable, HP=" +
+                       std::to_string(static_cast<int>(d.getHealthPercent())) + ", gear intact=" +
+                       std::to_string(d.getGearStatus() == GearStatus::Intact));
+    }
+
+    // 13. Cockpit eye point and FCU/telemetry snapshot
+    {
+        Aircraft p;
+        p.applySpec(spec, true);
+        p.setOrientation(glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
+        p.setPosition(glm::dvec3(0.0, 600.0, 0.0));
+        const glm::dvec3 eye = p.getCockpitWorldPosition() - p.getWorldPosition();
+        const bool eyeOk = std::abs(eye.x - spec.cockpitEyeLocal.x) < 0.01 &&
+                           std::abs(eye.y - spec.cockpitEyeLocal.y) < 0.01 &&
+                           std::abs(eye.z - spec.cockpitEyeLocal.z) < 0.01;
+        DamageSystem d;
+        CockpitTelemetry ct = Cockpit::buildTelemetry(p, FlightControlInput{}, d, 300.0f, false, false, true, 0.0f, 0.0f, 0.0f, 0.7f, false);
+        AutopilotState st;
+        st.master = true;
+        st.lateral = ApLateralMode::HeadingHold;
+        st.vertical = ApVerticalMode::VerticalSpeed;
+        st.speedHold = true;
+        st.targetSpeedKts = 250.0f;
+        st.targetHeadingDeg = 90.0f;
+        st.targetAltitudeFt = 5000.0f;
+        st.targetVsFpm = 1000.0f;
+        ct.apState = st;
+        const CockpitWarningState cw = Cockpit::evaluateWarnings(ct);
+        const bool fcuOk = ct.cockpitStyle == CockpitStyle::Airbus && ct.engineCount == 2 && ct.apState.master &&
+                           ct.apState.targetSpeedKts == 250.0f && ct.apState.targetHeadingDeg == 90.0f &&
+                           ct.apState.targetAltitudeFt == 5000.0f && ct.apState.targetVsFpm == 1000.0f;
+        log.record("A320-18-CockpitEyeTelemetry", eyeOk && fcuOk,
+                   "eye local (" + std::to_string(eye.x) + ", " + std::to_string(eye.y) + ", " + std::to_string(eye.z) +
+                       ") = catalog; FCU targets passed to cockpit telemetry (style=" + std::to_string(static_cast<int>(ct.cockpitStyle)) +
+                       "), warnings stall=" + std::to_string(cw.stall) + " overspeed=" + std::to_string(cw.overspeed));
+    }
+
+    std::cout << "==================== A320NEO VERIFY SUMMARY: " << log.passed << " PASSED, " << log.failed
+              << " FAILED ====================\n\n";
+    return log.failed == 0;
+}
+
+bool runC172Verification(Terrain& terrain, City& city) {
+    AuditLog log;
+    std::cout << "\n==================== CESSNA 172 SKYHAWK AIRCRAFT-SPECIFIC VERIFICATION ====================\n";
+
+    const AircraftEntry* entry = AircraftCatalog::find("c172");
+    if (!entry || !entry->modelAvailable) {
+        std::cerr << "[C172 Verify] Cessna 172 catalog entry or model is missing.\n";
+        return false;
+    }
+    const AircraftSpec spec = entry->spec;
+    const float rwYFallback = terrain.getHeightAt(1800.0, -240.0) + 0.10f;
+    terrain.update(1800.0, -300.0, glm::vec3(1.0f, 0.0f, 0.0f), true);
+    city.update(1800.0, -300.0, glm::vec3(1.0f, 0.0f, 0.0f), terrain, 0.0f, true);
+    float apronY = 42.0f;
+    const SurfaceType apronSurf = city.classifySurfaceAt(1800.0, -450.0, terrain, apronY);
+    const RunwayDescriptor haabRw = city.queryNearestRunway(2000.0, -240.0, terrain);
+    const float rwY = haabRw.valid ? haabRw.surfaceY : rwYFallback;
+
+    auto stepAir = [](Aircraft& p, const FlightControlInput& in, int steps) {
+        for (int i = 0; i < steps; ++i) p.update(in, 0.05f);
+    };
+    auto stepWorld = [&](Aircraft& p, DamageSystem& d, const FlightControlInput& in, int steps) {
+        for (int i = 0; i < steps; ++i) {
+            p.update(in, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            d.processFrame(col, p, true, 0.05f);
+        }
+    };
+    auto wrap360Deg = [](float deg) {
+        float r = std::fmod(deg, 360.0f);
+        if (r < 0.0f) r += 360.0f;
+        return r;
+    };
+    auto wrap180Deg = [&](float deg) {
+        const float r = wrap360Deg(deg);
+        return (r > 180.0f) ? r - 360.0f : r;
+    };
+    auto manualLaw = [&](const Aircraft& p, float desiredHdgDeg, float cmdVsMps, float targetSpeedMps,
+                         float feedForward) {
+        FlightControlInput out;
+        const float speedMps = std::max(18.0f, p.getSpeed());
+        const float hdgErrDeg = wrap180Deg(desiredHdgDeg - p.getHeadingDegrees());
+        const float targetRoll = std::clamp(hdgErrDeg * 0.95f, -18.0f, 18.0f);
+        out.roll = std::clamp((targetRoll - p.getRollDegrees()) * 0.036f -
+                                  glm::degrees(p.getRollRate()) * 0.012f, -0.65f, 0.65f);
+        const float rollRad = glm::radians(p.getRollDegrees());
+        out.yaw = std::clamp(0.60f * (-std::sin(rollRad) * 0.42f) +
+                                 0.40f * (-std::clamp(hdgErrDeg * 0.012f, -0.35f, 0.35f)) -
+                                 p.getEngineAsymmetryYawBias() * 0.08f, -0.65f, 0.65f);
+        const float sinRatio = std::clamp(cmdVsMps / speedMps, -0.36f, 0.36f);
+        const float targetPitch = std::clamp(glm::degrees(std::asin(sinRatio)), -12.0f, 16.0f);
+        const float vsErr = cmdVsMps - p.getVelocity().y;
+        out.pitch = std::clamp((targetPitch - p.getPitchDegrees()) * 0.075f + vsErr * 0.024f -
+                                   glm::degrees(p.getPitchRate()) * 0.012f, -0.65f, 0.65f);
+        out.throttle = (targetSpeedMps <= 0.0f)
+                           ? 1.0f
+                           : std::clamp(feedForward + (targetSpeedMps - p.getSpeed()) * 0.10f, -1.0f, 1.0f);
+        return out;
+    };
+
+    // 01. Catalog spec + real Cessna 172 OBJ model
+    {
+        Aircraft p;
+        p.applySpec(spec, true);
+        const bool loaded = p.loadModel(spec.modelPath);
+        const bool ok = loaded && p.hasModel() && p.getTriangleCount() > 2500 && p.getSectionCount() >= 6 &&
+                        spec.engineCount == 1 && spec.engineKind == EngineKind::PistonProp &&
+                        spec.cockpitStyle == CockpitStyle::Cessna && spec.cockpitInterior &&
+                        spec.hideCanopyGlassInCockpitView && !spec.retractableGear &&
+                        spec.parts.singleWheelGear && spec.flaps &&
+                        !spec.autopilot && !spec.autothrottle && !spec.ils &&
+                        spec.parts.propCount == 1 && std::abs(spec.parts.propRadius - 0.95f) < 0.01f &&
+                        std::abs(spec.maxSpeedMps - 66.0f) < 0.1f && std::abs(spec.cruiseSpeedMps - 59.0f) < 0.1f;
+        log.record("C172-01-SpecModel", ok,
+                   "spec id='" + spec.id + "' model=" + std::to_string(p.getTriangleCount()) + " tris, " +
+                       std::to_string(p.getSectionCount()) + " material sections, 1 piston engine, 2-blade prop r=" +
+                       std::to_string(spec.parts.propRadius) + " m, style=Cessna, fixed single-wheel gear, no AP/AT/ILS");
+    }
+
+    // 02. Cold start, idle stability and shutdown on the HAAB apron
+    {
+        Aircraft p;
+        p.applySpec(spec, true);
+        DamageSystem d;
+        p.resetEnginesAndFuel(false, 0.0f);
+        p.setGearDown(true, true);
+        p.setFlapNotch(0, true, true);
+        p.setSpeed(0.0f, false);
+        p.setParkingBrake(true);
+        p.setOrientation(glm::angleAxis(-glm::radians(180.0f), glm::vec3(0.0f, 1.0f, 0.0f)));
+        p.setPosition(glm::dvec3(1800.0, static_cast<double>(apronY) + 1.20, -450.0));
+        d.markParkedOnGround();
+        const float fuel0 = p.getFuelKg();
+        const bool cold = p.getRunningEngineCount() == 0 && p.getPropRpm() == 0.0f &&
+                          apronSurf == SurfaceType::AirportApron;
+        const bool startCmd = p.commandEngineStart(0);
+        bool sawStarting = false;
+        for (int i = 0; i < 70; ++i) {
+            p.update(FlightControlInput{}, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            d.processFrame(col, p, true, 0.05f);
+            if (p.getEngine(0).state == EngineLifecycleState::Starting) sawStarting = true;
+            if (p.getEngine(0).state == EngineLifecycleState::Running && i > 12) break;
+        }
+        p.setThrottle(0.0f);
+        stepWorld(p, d, FlightControlInput{}, 40);
+        const bool running = startCmd && sawStarting && p.getEngine(0).state == EngineLifecycleState::Running &&
+                             p.getRunningEngineCount() == 1 && p.getEngine(1).state == EngineLifecycleState::Off;
+        const float idleRpm = p.getPropRpm();
+        const float idleEgt = p.getEngine(0).egtCelsius;
+        const float idleFlow = p.getFuelFlowKgPerHr();
+        const bool idleOk = idleRpm > 680.0f && idleRpm < 780.0f && idleEgt > 400.0f && idleEgt < 800.0f &&
+                            p.getSpeed() < 0.2f && p.getFuelKg() < fuel0 && idleFlow > 2.0f && idleFlow < 9.0f;
+        p.commandEngineShutdown(0);
+        stepWorld(p, d, FlightControlInput{}, 100);
+        const bool off = p.getEngine(0).state == EngineLifecycleState::Off && p.getRunningEngineCount() == 0 &&
+                         p.getPropRpm() < 5.0f && p.getFuelFlowKgPerHr() < 0.05f;
+        log.record("C172-02-EngineStartStop", cold && running && idleOk && off && d.getHealthPercent() >= 99.9f,
+                   "cold=" + std::to_string(cold) + " start=" + std::to_string(running) + " idle " +
+                       std::to_string(static_cast<int>(idleRpm)) + " RPM, EGT " + std::to_string(static_cast<int>(idleEgt)) +
+                       " C, idle fuel " + std::to_string(idleFlow) + " kg/h; shutdown OFF=" + std::to_string(off));
+    }
+
+    // 03/04. Throttle, propeller RPM response and piston fuel burn on HAAB RWY 07R
+    {
+        terrain.update(1400.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), true);
+        city.update(1400.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), terrain, 0.0f, true);
+        Aircraft p;
+        p.applySpec(spec, true);
+        DamageSystem d;
+        p.resetEnginesAndFuel(true, 0.90f);
+        p.setGearDown(true, true);
+        p.setParkingBrake(false);
+        p.setFlapNotch(0, true, true);
+        p.setSpeed(0.0f, false);
+        p.setOrientation(glm::angleAxis(-glm::radians(90.0f), glm::vec3(0.0f, 1.0f, 0.0f)));
+        p.setPosition(glm::dvec3(1230.0, static_cast<double>(rwY) + 1.25, -240.0));
+        d.markParkedOnGround();
+        p.setThrottle(0.0f);
+        stepWorld(p, d, FlightControlInput{}, 40);
+        const float idleRpm = p.getPropRpm();
+        const float idleSpeed = p.getSpeed();
+        const float idleFlow = p.getFuelFlowKgPerHr();
+        p.setThrottle(0.50f);
+        stepWorld(p, d, FlightControlInput{}, 60);
+        const float midRpm = p.getPropRpm();
+        const float midSpeed = p.getSpeed();
+        const float midFlow = p.getFuelFlowKgPerHr();
+        const float fuelMid = p.getFuelKg();
+        p.setThrottle(1.0f);
+        stepWorld(p, d, FlightControlInput{}, 80);
+        const float fullRpm = p.getPropRpm();
+        const float fullSpeed = p.getSpeed();
+        const float fullFlow = p.getFuelFlowKgPerHr();
+        const float fuelFull = p.getFuelKg();
+        const bool throttleOk = idleRpm > 680.0f && idleRpm < 780.0f && midRpm > idleRpm + 250.0f &&
+                                fullRpm > midRpm + 350.0f && fullRpm > 2250.0f && fullRpm < 2500.0f &&
+                                idleSpeed < 1.0f && midSpeed > 2.0f && fullSpeed > midSpeed + 3.0f &&
+                                d.getHealthPercent() >= 99.9f;
+        log.record("C172-03-ThrottleProp", throttleOk,
+                   "RPM idle " + std::to_string(static_cast<int>(idleRpm)) + " -> 50% " + std::to_string(static_cast<int>(midRpm)) +
+                       " -> 100% " + std::to_string(static_cast<int>(fullRpm)) + "; speed " + std::to_string(idleSpeed) +
+                       " / " + std::to_string(midSpeed) + " / " + std::to_string(fullSpeed) + " m/s");
+        const bool fuelOk = idleFlow > 2.0f && idleFlow < 9.0f && fullFlow > 20.0f && fullFlow < 36.0f &&
+                            fullFlow > idleFlow * 3.0f && midFlow > idleFlow * 1.5f && fuelFull < fuelMid - 0.01f;
+        log.record("C172-04-FuelBurn", fuelOk,
+                   "flow idle " + std::to_string(idleFlow) + " kg/h, 50% " + std::to_string(midFlow) +
+                       " kg/h, full " + std::to_string(fullFlow) + " kg/h; fuel " + std::to_string(fuelMid) + " -> " +
+                       std::to_string(fuelFull) + " kg");
+    }
+
+    // 05. Flaps 0-10-20-30 deg + overspeed protection
+    {
+        Aircraft p;
+        p.applySpec(spec, true);
+        p.resetEnginesAndFuel(true, 0.70f);
+        p.setGearDown(true, true);
+        p.setPosition(glm::dvec3(0.0, 900.0, 0.0));
+        p.setOrientation(glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
+        p.setFlapNotch(0, true, true);
+        const float vFe3 = p.getFlapLimitSpeedMps(3);
+        p.setSpeed(40.0f, true);
+        p.setThrottle(0.35f);
+        std::string angles = "0";
+        bool flapOk = true;
+        float prevAngle = 0.0f;
+        for (int n = 1; n <= 3; ++n) {
+            const bool accepted = p.setFlapNotch(n, false, false);
+            for (int i = 0; i < 80; ++i) p.update(FlightControlInput{}, 0.05f);
+            const float a = p.getFlapAngleDegrees();
+            angles += " -> " + std::to_string(static_cast<int>(std::lround(a)));
+            flapOk = flapOk && accepted && p.getFlapNotch() == n && a > prevAngle + 4.0f &&
+                     std::abs(a - p.getTargetFlapDegrees()) < 1.5f;
+            prevAngle = a;
+        }
+        p.setSpeed(vFe3 + 15.0f, true);
+        p.setFlapNotch(0, false, false);
+        for (int i = 0; i < 120; ++i) p.update(FlightControlInput{}, 0.05f);
+        const bool notch0 = p.getFlapNotch() == 0;
+        const bool req = p.setFlapNotch(3, false, false);
+        const bool blocked = !req || p.getFlapNotch() == 0;
+        for (int i = 0; i < 20; ++i) p.update(FlightControlInput{}, 0.05f);
+        const bool stayed = p.getFlapNotch() == 0;
+        log.record("C172-05-FlapsOverspeed", flapOk && notch0 && blocked && stayed,
+                   "notches 0->1->2->3 angles " + angles + " deg; VFE3=" + std::to_string(static_cast<int>(vFe3)) +
+                       " m/s; overspeed block=" + std::to_string(blocked && stayed));
+    }
+
+    // 06. Elevator, aileron and rudder response in flight
+    {
+        Aircraft e;
+        e.applySpec(spec, true);
+        e.resetEnginesAndFuel(true, 0.75f);
+        e.setPosition(glm::dvec3(0.0, 700.0, 0.0));
+        e.setOrientation(glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
+        e.setSpeed(48.0f, true);
+        FlightControlInput pitchIn;
+        pitchIn.pitch = 0.65f;
+        pitchIn.throttle = 0.75f;
+        stepAir(e, pitchIn, 6);
+        const float elevDefl = e.getElevatorDeflectionDeg();
+        stepAir(e, pitchIn, 24);
+        const float pitchGain = e.getPitchDegrees();
+        const bool elevOk = std::abs(elevDefl) > 2.0f && pitchGain > 3.0f;
+
+        Aircraft a;
+        a.applySpec(spec, true);
+        a.resetEnginesAndFuel(true, 0.75f);
+        a.setPosition(glm::dvec3(0.0, 700.0, 0.0));
+        a.setOrientation(glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
+        a.setSpeed(48.0f, true);
+        FlightControlInput rollIn;
+        rollIn.roll = 0.65f;
+        rollIn.throttle = 0.75f;
+        stepAir(a, rollIn, 6);
+        const float ailDefl = a.getAileronDeflectionDeg();
+        stepAir(a, rollIn, 24);
+        const float rollGain = a.getRollDegrees();
+        const bool aileronOk = std::abs(ailDefl) > 2.0f && std::abs(rollGain) > 6.0f;
+
+        Aircraft r;
+        r.applySpec(spec, true);
+        r.resetEnginesAndFuel(true, 0.75f);
+        r.setPosition(glm::dvec3(0.0, 700.0, 0.0));
+        r.setOrientation(glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
+        r.setSpeed(48.0f, true);
+        const float hdg0 = r.getHeadingDegrees();
+        FlightControlInput yawIn;
+        yawIn.yaw = 0.65f;
+        yawIn.throttle = 0.75f;
+        stepAir(r, yawIn, 6);
+        const float rudDefl = r.getRudderDeflectionDeg();
+        stepAir(r, yawIn, 24);
+        const float yawGain = angularDiffDeg(r.getHeadingDegrees(), hdg0);
+        const bool rudderOk = std::abs(rudDefl) > 2.0f && yawGain > 2.0f;
+
+        log.record("C172-06-Elevator", elevOk, "deflection " + std::to_string(elevDefl) + " deg -> pitch " +
+                                                    std::to_string(pitchGain) + " deg");
+        log.record("C172-07-Aileron", aileronOk, "deflection " + std::to_string(ailDefl) + " deg -> roll " +
+                                                     std::to_string(rollGain) + " deg");
+        log.record("C172-08-Rudder", rudderOk, "deflection " + std::to_string(rudDefl) + " deg -> heading change " +
+                                                    std::to_string(yawGain) + " deg");
+    }
+
+    // 09. Parking brake hold, ground acceleration and wheel braking on the apron
+    {
+        Aircraft p;
+        p.applySpec(spec, true);
+        DamageSystem d;
+        p.resetEnginesAndFuel(true, 0.80f);
+        p.setGearDown(true, true);
+        p.setFlapNotch(0, true, true);
+        p.setSpeed(0.0f, false);
+        p.setParkingBrake(true);
+        p.setOrientation(glm::angleAxis(-glm::radians(180.0f), glm::vec3(0.0f, 1.0f, 0.0f)));
+        p.setPosition(glm::dvec3(1800.0, static_cast<double>(apronY) + 1.20, -450.0));
+        d.markParkedOnGround();
+        FlightControlInput holdIn;
+        holdIn.throttle = 0.60f;
+        stepWorld(p, d, holdIn, 40);
+        const float heldSpeed = p.getSpeed();
+        const bool heldOk = heldSpeed < 0.05f && p.isParkingBrakeEngaged();
+        p.setParkingBrake(false);
+        FlightControlInput goIn;
+        goIn.throttle = 1.0f;
+        stepWorld(p, d, goIn, 60);
+        const float accelSpeed = p.getSpeed();
+        float brakeSpeed = accelSpeed;
+        for (int i = 0; i < 200 && brakeSpeed > 0.2f; ++i) {
+            FlightControlInput brk;
+            brk.throttle = -1.0f;
+            brk.brake = 1.0f;
+            stepWorld(p, d, brk, 1);
+            brakeSpeed = p.getSpeed();
+        }
+        log.record("C172-09-BrakesGround", heldOk && accelSpeed > 6.0f && brakeSpeed < 0.3f && d.getHealthPercent() >= 99.9f,
+                   "parking brake held at 60% power (speed " + std::to_string(heldSpeed) + " m/s); released accel to " +
+                       std::to_string(accelSpeed) + " m/s; full brake to " + std::to_string(brakeSpeed) + " m/s");
+    }
+
+    // 10/11. Takeoff, climb and level cruise (manual flight, no autopilot)
+    const float stallMps = std::max(spec.stallSpeedMps, 15.0f);
+    const float stallKts = stallMps * 1.94384f;
+    const float vRotMps = std::clamp(stallMps * 1.35f, 30.0f, 95.0f);
+    const float vCruiseKts = std::clamp(stallMps * 3.7f, 65.0f, std::min(330.0f, spec.maxSpeedMps * 1.94384f * 0.80f));
+    const float vAppKts = std::clamp(stallMps * 2.55f, 60.0f, 160.0f);
+    const float vAppMps = vAppKts / 1.94384f;
+    const float vClimbFpm = std::clamp(stallMps * 75.0f, 1200.0f, 2800.0f);
+    const float cruiseAltFt = 3000.0f;
+    const float cruiseAltM = cruiseAltFt * 0.3048f;
+    const float vAppStartMps = std::clamp(vAppMps * 1.35f, 30.0f, 110.0f);
+    {
+        terrain.update(1600.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), true);
+        city.update(1600.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), terrain, 0.0f, true);
+        Aircraft p;
+        DamageSystem d;
+        Autopilot ap;
+        p.applySpec(spec, true);
+        p.resetEnginesAndFuel(true, 0.97f);
+        p.setGearDown(true, true);
+        p.setFlapNotch(1, true, true);
+        p.setParkingBrake(false);
+        p.setSpeed(0.0f, false);
+        p.setOrientation(glm::angleAxis(-glm::radians(90.0f), glm::vec3(0.0f, 1.0f, 0.0f)));
+        p.setPosition(glm::dvec3(1120.0, static_cast<double>(rwY) + 1.25, -240.0));
+        d.markParkedOnGround();
+        float hGround = -1.0f;
+        bool lifted = false;
+        float liftoffSpd = 0.0f, liftoffRpm = 0.0f;
+        const float vRotStart = vRotMps * std::clamp(0.70f * (17.0f / std::max(8.0f, spec.pitchRateDegPerSec)), 0.62f, 0.85f);
+        for (int i = 0; i < 2000; ++i) {
+            const glm::dvec3 pos = p.getWorldPosition();
+            FlightControlInput in;
+            in.throttle = 1.0f;
+            if (p.getSpeed() >= vRotStart) in = manualLaw(p, 90.0f, 0.19f * p.getSpeed(), 0.0f, 1.0f);
+            if (d.isGrounded()) {
+                const float zCorr = std::clamp(static_cast<float>(-240.0 - pos.z) * 0.35f, -8.0f, 8.0f);
+                const float err = signedHeadingErrorDeg(90.0f + zCorr, p.getHeadingDegrees());
+                in.yaw = std::clamp(-err * 0.05f, -0.45f, 0.45f);
+            }
+            p.update(in, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            d.processFrame(col, p, true, 0.05f);
+            terrain.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), false);
+            city.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), terrain, 0.05f, false);
+            if (d.isCrashed()) break;
+            const float hAboveRwy = static_cast<float>(p.getPosition().y) - rwY;
+            if (hGround < 0.0f) hGround = hAboveRwy;
+            if (!lifted && hAboveRwy > hGround + 1.0f) {
+                lifted = true;
+                liftoffSpd = p.getSpeed();
+                liftoffRpm = p.getPropRpm();
+            }
+            if (lifted && hAboveRwy > hGround + 12.0f) break;
+        }
+        log.record("C172-10-Takeoff",
+                   lifted && !d.isCrashed() && d.getHealthPercent() >= 99.0f &&
+                       liftoffSpd >= vRotMps * 0.85f && liftoffSpd <= vRotMps * 1.25f && liftoffRpm > 2000.0f,
+                   "rotate target " + std::to_string(static_cast<int>(vRotMps * 1.94384f)) + " kt; liftoff at " +
+                       std::to_string(static_cast<int>(liftoffSpd * 1.94384f)) + " kt, " +
+                       std::to_string(static_cast<int>(liftoffRpm)) + " RPM, HP=" + std::to_string(static_cast<int>(d.getHealthPercent())));
+
+        p.setFlapNotch(0, false, false);
+        ap.reset(p);
+        const float climbStartAlt = static_cast<float>(p.getPosition().y);
+        float peakClimbFpm = 0.0f;
+        for (int i = 0; i < 6000; ++i) {
+            const float altM = static_cast<float>(p.getPosition().y);
+            const float vsCmd = std::clamp((cruiseAltM - altM) * 0.08f, -2.0f, vClimbFpm / 196.8504f);
+            const FlightControlInput cmd = manualLaw(p, 90.0f, vsCmd, 0.0f, 1.0f);
+            p.update(cmd, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            d.processFrame(col, p, true, 0.05f);
+            terrain.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), false);
+            city.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), terrain, 0.05f, false);
+            if (d.isCrashed()) break;
+            peakClimbFpm = std::max(peakClimbFpm, p.getVelocity().y * 196.8504f);
+            if (static_cast<float>(p.getPosition().y) >= cruiseAltM - 12.0f) break;
+        }
+        const float climbGain = static_cast<float>(p.getPosition().y) - climbStartAlt;
+        const bool climbOk = lifted && !d.isCrashed() && climbGain > 300.0f &&
+                             static_cast<float>(p.getPosition().y) >= cruiseAltM - 60.0f && p.isGearDown();
+        log.record("C172-11-Climb", climbOk,
+                   "manual full-power climb to " + std::to_string(static_cast<int>(cruiseAltFt)) + " ft: gain " +
+                       std::to_string(static_cast<int>(climbGain)) + " m, peak climb " +
+                       std::to_string(static_cast<int>(peakClimbFpm)) + " fpm, fixed gear down=" + std::to_string(p.isGearDown()));
+
+        float maxAltErr = 0.0f, minSpdKts = 999.0f, maxSpdKts = 0.0f, cruiseRpmSum = 0.0f;
+        int cruiseSamples = 0;
+        for (int i = 0; i < 600; ++i) {
+            const float altM = static_cast<float>(p.getPosition().y);
+            const float vsCmd = std::clamp((cruiseAltM - altM) * 0.25f, -3.0f, 3.0f);
+            const FlightControlInput cmd = manualLaw(p, 90.0f, vsCmd, vCruiseKts / 1.94384f, 0.30f);
+            p.update(cmd, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            d.processFrame(col, p, true, 0.05f);
+            terrain.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), false);
+            city.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), terrain, 0.05f, false);
+            if (d.isCrashed()) break;
+            if (i > 250) {
+                maxAltErr = std::max(maxAltErr, std::abs(static_cast<float>(p.getPosition().y) * 3.28084f - cruiseAltFt));
+                const float kts = p.getSpeed() * 1.94384f;
+                minSpdKts = std::min(minSpdKts, kts);
+                maxSpdKts = std::max(maxSpdKts, kts);
+                cruiseRpmSum += p.getPropRpm();
+                ++cruiseSamples;
+            }
+        }
+        const float cruiseRpm = (cruiseSamples > 0) ? (cruiseRpmSum / cruiseSamples) : 0.0f;
+        const bool cruiseOk = !d.isCrashed() && maxAltErr < 90.0f && minSpdKts > vCruiseKts * 0.85f &&
+                              maxSpdKts < vCruiseKts * 1.15f && cruiseRpm > 900.0f && cruiseRpm < 2600.0f;
+        log.record("C172-12-Cruise", cruiseOk,
+                   std::to_string(static_cast<int>(cruiseAltFt)) + " ft / ~" + std::to_string(static_cast<int>(vCruiseKts)) +
+                       " kt for 30 s: max alt error " + std::to_string(static_cast<int>(maxAltErr)) + " ft, speed " +
+                       std::to_string(static_cast<int>(minSpdKts)) + "-" + std::to_string(static_cast<int>(maxSpdKts)) +
+                       " kt, mean RPM " + std::to_string(static_cast<int>(cruiseRpm)));
+
+        const bool m1 = ap.toggleMaster(p, true);
+        ap.setMaster(true, p);
+        ap.toggleSpeedHold(p);
+        const bool noApOk = (!m1 && !ap.isEngaged() && !ap.getState().speedHold && !d.isCrashed());
+        log.record("C172-13-NoAutopilot", noApOk,
+                   std::string("spec autopilot=") + std::to_string(spec.autopilot) + " autothrottle=" +
+                       std::to_string(spec.autothrottle) + " ils=" + std::to_string(spec.ils) +
+                       ": toggleMaster refused=" + std::to_string(!m1) + ", master=" + std::to_string(ap.isEngaged()) +
+                       ", speedHold=" + std::to_string(ap.getState().speedHold));
+    }
+
+    // 14/15/16. Manual approach, touchdown, rollout and shutdown on HAAB RWY 07R
+    {
+        terrain.update(1000.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), true);
+        city.update(1000.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), terrain, 0.0f, true);
+        Aircraft p;
+        DamageSystem d;
+        Autopilot ap;
+        IlsSystem ils;
+        p.applySpec(spec, true);
+        p.resetEnginesAndFuel(true, 0.70f);
+        p.setGearDown(true, true);
+        p.setFlapNotch(0, true, true);
+        p.setOrientation(glm::angleAxis(-glm::radians(76.0f), glm::vec3(0.0f, 1.0f, 0.0f)));
+        const float appStartX = -1100.0f;
+        const float appStartY = rwY + (1510.0f - appStartX) * std::tan(glm::radians(3.0f)) + 6.0f;
+        p.setPosition(glm::dvec3(static_cast<double>(appStartX), static_cast<double>(appStartY), -330.0));
+        p.setSpeed(vAppStartMps, true);
+        ils.setPreset(1);
+        ils.update(p, terrain, city, appStartY - rwY);
+        ap.reset(p);
+        bool locCaptured = false, gsCaptured = false, flapsFull = false, gearDown = false;
+        bool touchdown = false;
+        float touchZ = 0.0f, touchSpdKts = 0.0f, touchSinkMps = 0.0f;
+        GearStatus gearAtTouch = GearStatus::Intact;
+        for (int i = 0; i < 2600; ++i) {
+            const float dt = 0.05f;
+            const float curAgl = static_cast<float>(p.getPosition().y) - rwY;
+            ils.update(p, terrain, city, curAgl);
+            const IlsTelemetry& it = ils.getTelemetry();
+            const ApGuidanceSignals guid = ils.buildIlsGuidance();
+            if (it.locCaptured) locCaptured = true;
+            if (it.gsCaptured) gsCaptured = true;
+            if (p.getFlapNotch() < 1 && p.getSpeed() <= Aircraft::getFlapMaxSafeSpeedMps(1)) p.stepFlaps(+1);
+            if (p.getFlapNotch() < 2 && p.getSpeed() <= Aircraft::getFlapMaxSafeSpeedMps(2)) p.stepFlaps(+1);
+            if (p.getFlapNotch() < 3 && p.getSpeed() <= Aircraft::getFlapMaxSafeSpeedMps(3)) p.stepFlaps(+1);
+            if (p.getFlapNotch() == 3 && std::abs(p.getFlapAngleDegrees() - 30.0f) < 0.6f) flapsFull = true;
+            if (p.getGearDeploymentState() == GearDeploymentState::Down) gearDown = true;
+            const float spdMps = std::max(18.0f, p.getSpeed());
+            const float hdgCmd = wrap360Deg(guid.ilsCourseDeg +
+                                            std::clamp(guid.ilsLocDevDots * 24.0f, -25.0f, 25.0f));
+            const float geomAlt = rwY + static_cast<float>((1510.0 - p.getWorldPosition().x) * 0.05241);
+            float vsCmd;
+            if (curAgl < 9.0f) {
+                vsCmd = std::clamp(-0.022f * spdMps, -3.2f, -0.45f);
+            } else {
+                vsCmd = std::clamp(-spdMps * 0.05241f + (geomAlt - static_cast<float>(p.getPosition().y)) * 0.22f,
+                                   -7.0f, 1.0f);
+            }
+            const float vTgt = (curAgl < 9.0f) ? std::max(stallMps * 1.05f, vAppMps * 0.85f) : vAppMps;
+            const FlightControlInput cmd = manualLaw(p, hdgCmd, vsCmd, vTgt, 0.32f);
+            p.update(cmd, dt, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            d.processFrame(col, p, true, dt);
+            terrain.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), false);
+            city.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), terrain, dt, false);
+            if (d.isCrashed()) break;
+            if (d.isGrounded() && i > 10) {
+                touchdown = true;
+                touchZ = static_cast<float>(p.getWorldPosition().z);
+                touchSpdKts = d.getTouchdownSpeedKts();
+                touchSinkMps = col.verticalSinkRate;
+                gearAtTouch = d.getGearStatus();
+                break;
+            }
+        }
+        const LandingOutcome touchOutcome = d.getLandingOutcome();
+        log.record("C172-14-Approach",
+                   locCaptured && gsCaptured && flapsFull && gearDown && touchdown && !d.isCrashed(),
+                   "manual final (no ILS spec): LOC=" + std::to_string(locCaptured) + " GS=" + std::to_string(gsCaptured) +
+                       " flaps30=" + std::to_string(flapsFull) + " gearDown=" + std::to_string(gearDown));
+        log.record("C172-15-Touchdown",
+                   touchdown && touchOutcome == LandingOutcome::SuccessfulRunwayLanding &&
+                       std::abs(touchZ + 240.0f) < 25.0f && gearAtTouch == GearStatus::Intact,
+                   "manual flare: touchdown z=" + std::to_string(static_cast<int>(touchZ)) +
+                       " (centerline -240), sink " + std::to_string(touchSinkMps) + " m/s, speed " +
+                       std::to_string(static_cast<int>(touchSpdKts)) + " kt, outcome=" + std::to_string(static_cast<int>(touchOutcome)) +
+                       " (1=success), gear intact=" + std::to_string(gearAtTouch == GearStatus::Intact));
+        log.record("C172-16-TouchdownSpeed",
+                   touchdown && touchSpdKts >= stallKts * 1.03f && touchSpdKts <= vAppKts * 1.20f,
+                   "touchdown " + std::to_string(static_cast<int>(touchSpdKts)) + " kt; stall " +
+                       std::to_string(static_cast<int>(stallKts)) + " kt; allowed " +
+                       std::to_string(static_cast<int>(stallKts * 1.03f)) + "-" + std::to_string(static_cast<int>(vAppKts * 1.20f)) + " kt");
+
+        bool stoppedOnRunway = false;
+        float preBrakeSpeed = 0.0f;
+        for (int i = 0; i < 600; ++i) {
+            FlightControlInput brk;
+            brk.throttle = (p.getThrottle() > 0.0f) ? -1.0f : 0.0f;
+            brk.brake = 1.0f;
+            p.update(brk, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            d.processFrame(col, p, true, 0.05f);
+            if (preBrakeSpeed == 0.0f && p.getSpeed() > 0.0f) preBrakeSpeed = p.getSpeed();
+            if (p.isGroundStopped() && p.getSpeed() == 0.0f && col.surfaceType == SurfaceType::AirportRunway) {
+                stoppedOnRunway = true;
+                break;
+            }
+        }
+        p.commandEngineShutdown(-1);
+        bool parkedSafe = true;
+        for (int i = 0; i < 90; ++i) {
+            p.update(FlightControlInput{}, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            if (col.verticalSinkRate > 0.25f || p.getSpeed() > 0.001f) parkedSafe = false;
+            d.processFrame(col, p, true, 0.05f);
+        }
+        const bool off = p.getEngine(0).state == EngineLifecycleState::Off && p.getPropRpm() < 5.0f && p.getFuelFlowKgPerHr() < 0.01f;
+        log.record("C172-17-RolloutShutdown",
+                   touchdown && stoppedOnRunway && parkedSafe && off && p.getFuelFlowKgPerHr() < 0.05f &&
+                       d.getHealthPercent() >= 99.0f && d.getGearStatus() == GearStatus::Intact && !d.isCrashed() &&
+                       d.getLandingOutcome() == LandingOutcome::SuccessfulRunwayLanding,
+                   "braked " + std::to_string(static_cast<int>(preBrakeSpeed)) + " m/s to 0 on RWY 07R, engine OFF at " +
+                       std::to_string(static_cast<int>(p.getPropRpm())) + " RPM, 4.5 s parked stable, HP=" +
+                       std::to_string(static_cast<int>(d.getHealthPercent())) + ", gear intact=" +
+                       std::to_string(d.getGearStatus() == GearStatus::Intact));
+    }
+
+    // 18. Cockpit eye point, analog GA telemetry and warning states
+    {
+        Aircraft p;
+        DamageSystem d;
+        p.applySpec(spec, true);
+        p.setOrientation(glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
+        p.setPosition(glm::dvec3(0.0, 900.0, 0.0));
+        p.resetEnginesAndFuel(true, 0.80f);
+        p.setSpeed(48.0f, true);
+        p.update(FlightControlInput{}, 0.05f);
+        const glm::dvec3 eye = p.getCockpitWorldPosition() - p.getWorldPosition();
+        const bool eyeOk = std::abs(eye.x - spec.cockpitEyeLocal.x) < 0.01 &&
+                           std::abs(eye.y - spec.cockpitEyeLocal.y) < 0.01 &&
+                           std::abs(eye.z - spec.cockpitEyeLocal.z) < 0.01 &&
+                           spec.cockpitEyeLocal.x < -0.2f; // left pilot seat, not centreline
+        CockpitTelemetry ct = Cockpit::buildTelemetry(p, FlightControlInput{}, d, 300.0f, false, false, true, 0.0f, 0.0f, 0.0f, 0.7f, false);
+        const bool telOk = ct.cockpitStyle == CockpitStyle::Cessna && ct.engineCount == 1 && ct.pistonProp &&
+                           std::abs(ct.engineRpm - p.getPropRpm()) < 1.0f && ct.engineRpm > 1800.0f;
+        CockpitTelemetry lowSpd = ct;
+        lowSpd.speedMps = 12.0f;
+        lowSpd.engineStates[0] = EngineLifecycleState::Off;
+        lowSpd.engineSpool[0] = 0.0f;
+        lowSpd.engineRpm = 0.0f;
+        lowSpd.maxSpeedMps = spec.maxSpeedMps;
+        const CockpitWarningState cwLow = Cockpit::evaluateWarnings(lowSpd);
+        CockpitTelemetry fast = ct;
+        fast.speedMps = spec.maxSpeedMps * 1.25f;
+        const CockpitWarningState cwFast = Cockpit::evaluateWarnings(fast);
+        log.record("C172-18-CockpitEyeTelemetry", eyeOk && telOk,
+                   "eye local (" + std::to_string(eye.x) + ", " + std::to_string(eye.y) + ", " + std::to_string(eye.z) +
+                       ") = catalog left seat; style=" + std::to_string(static_cast<int>(ct.cockpitStyle)) +
+                       ", engines=" + std::to_string(ct.engineCount) + " piston=" + std::to_string(ct.pistonProp) +
+                       ", RPM " + std::to_string(static_cast<int>(ct.engineRpm)) + " (telemetry) vs " +
+                       std::to_string(static_cast<int>(p.getPropRpm())) + " (model); warnings: low-speed stall=" +
+                       std::to_string(cwLow.stall) + " engineOut=" + std::to_string(cwLow.engineOut) +
+                       ", overspeed=" + std::to_string(cwFast.overspeed));
+    }
+
+    // 19. Real 3D cockpit interior build (GL): Cessna GA cabin geometry
+    {
+        Cockpit ck;
+        ck.setStyle(spec.cockpitStyle, spec.cockpitEyeLocal);
+        const bool initOk = ck.initialize("fonts/ShareTechMono-Regular.ttf");
+        const size_t verts = ck.getVertexCount();
+        const size_t tris = ck.getTriangleCount();
+        const bool ok = initOk && ck.getStyle() == CockpitStyle::Cessna && verts > 500 && tris > 300 && tris < 60000;
+        log.record("C172-19-CockpitInterior", ok,
+                   "Cessna style interior built: " + std::to_string(verts) + " vertices, " + std::to_string(tris) +
+                       " triangles (panel, six-pack, engine cluster, avionics, seats, rear bench, trim)");
+        ck.releaseGL();
+    }
+
+    // 20. Cameras: pilot eye, copilot seat, rear cabin seat, head-look and exterior orbit
+    {
+        Aircraft p;
+        p.applySpec(spec, true);
+        p.setOrientation(glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
+        p.setPosition(glm::dvec3(0.0, 900.0, 0.0));
+        Camera cam;
+        cam.setMode(CameraMode::FirstPersonCockpit);
+        cam.snapToAircraft(p);
+        const glm::dvec3 eyeW = p.getCockpitWorldPosition();
+        const glm::dvec3 posPilot = cam.getWorldPosition();
+        const bool pilotOk = glm::length(posPilot - eyeW) < 0.05;
+        cam.setCockpitSeatOffset(glm::vec3(0.66f, 0.0f, 0.0f));
+        cam.snapToAircraft(p);
+        const glm::dvec3 posCopilot = cam.getWorldPosition();
+        const bool copilotOk = std::abs((posCopilot.x - posPilot.x) - 0.66f) < 0.02 &&
+                               std::abs(posCopilot.y - posPilot.y) < 0.02 && std::abs(posCopilot.z - posPilot.z) < 0.02;
+        cam.setCockpitSeatOffset(glm::vec3(0.33f, -0.18f, 1.55f));
+        cam.snapToAircraft(p);
+        const glm::dvec3 posCabin = cam.getWorldPosition();
+        const glm::vec3 cabDelta = glm::vec3(posCabin - posPilot);
+        const bool cabinOk = std::abs(cabDelta.x - 0.33f) < 0.02 && std::abs(cabDelta.y + 0.18f) < 0.02 &&
+                             std::abs(cabDelta.z - 1.55f) < 0.02;
+        cam.setCockpitSeatOffset(glm::vec3(0.0f));
+        cam.snapToAircraft(p);
+        const glm::vec3 fwd0 = cam.getForward();
+        const float fov0 = cam.getFovDegrees();
+        cam.setCockpitLookAngles(95.0f, 0.0f, 62.0f);
+        cam.snapToAircraft(p);
+        const glm::vec3 fwdLeft = cam.getForward();
+        const float leftAngleDeg = glm::degrees(std::acos(std::clamp(glm::dot(fwd0, fwdLeft), -1.0f, 1.0f)));
+        cam.setCockpitLookAngles(0.0f, 35.0f, 62.0f);
+        cam.snapToAircraft(p);
+        const glm::vec3 fwdUp = cam.getForward();
+        // Hold-to-look-back (over-the-shoulder view into the rear cabin)
+        cam.resetCockpitView();
+        cam.setCockpitLookAngles(0.0f, 0.0f, 62.0f);
+        cam.setLookBackActive(true);
+        cam.snapToAircraft(p);
+        for (int i = 0; i < 40; ++i) cam.update(p, 0.05f);
+        const glm::vec3 fwdBack = cam.getForward();
+        const float lookBackBlend = cam.getLookBackBlend();
+        const bool lookOk = leftAngleDeg > 70.0f && fwdUp.y > 0.35f && fwdBack.z > 0.5f && lookBackBlend > 0.85f &&
+                            cam.getCockpitTargetFovDeg() > 40.0f && cam.getCockpitYawDeg() == 0.0f;
+        cam.setLookBackActive(false);
+        cam.resetCockpitView();
+        cam.setMode(CameraMode::ExteriorOrbit);
+        cam.setExteriorOrbit(205.0f, 14.0f, 13.0f, 0.4f);
+        cam.snapToAircraft(p);
+        const glm::dvec3 posExt = cam.getWorldPosition();
+        const float extDist = static_cast<float>(glm::length(posExt - (p.getWorldPosition() + glm::dvec3(0.0, 0.4, 0.0))));
+        const bool extOk = std::abs(extDist - 13.0f) < 0.6f && posExt.y > p.getWorldPosition().y;
+        log.record("C172-20-Cameras", pilotOk && copilotOk && cabinOk && lookOk && extOk,
+                   "pilot eye=" + std::to_string(pilotOk) + ", copilot +0.66 m=" + std::to_string(copilotOk) +
+                       ", cabin seat (" + std::to_string(cabDelta.x) + ", " + std::to_string(cabDelta.y) + ", " +
+                       std::to_string(cabDelta.z) + ")=" + std::to_string(cabinOk) +                        ", head-look left " +
+                       std::to_string(static_cast<int>(leftAngleDeg)) + " deg / up " + std::to_string(fwdUp.y) +
+                       " / look-back blend " + std::to_string(lookBackBlend) + " fwd.z " + std::to_string(fwdBack.z) +
+                       "=" + std::to_string(lookOk) +
+                       ", exterior orbit dist " + std::to_string(extDist) + " m=" + std::to_string(extOk));
+    }
+
+    // 21. Piston-prop audio synthesis: firing frequency and level follow prop RPM, no turbine whine
+    {
+        SoundSystem ss;
+        const bool initOk = ss.initialize(true);
+        SoundFrameState st;
+        st.pistonProp = true;
+        st.engines[0].phase = SoundEnginePhase::Running;
+        st.engines[0].spool01 = 0.06f;
+        st.engines[0].health01 = 1.0f;
+        st.engines[1].phase = SoundEnginePhase::Off;
+        st.engines[1].spool01 = 0.0f;
+        st.cockpitView = true;
+        st.grounded = true;
+        st.airspeedMps = 0.0f;
+        std::vector<float> buf(static_cast<size_t>(SoundSystem::kBufferFrames) * 2u, 0.0f);
+        ss.updateFrameState(st, 0.05f);
+        AudioChannelSnapshot snapIdle{};
+        for (int b = 0; b < 12; ++b) snapIdle = ss.renderMixBlock(buf.data(), SoundSystem::kBufferFrames);
+        const float idleFireHz = static_cast<float>(ss.getActiveEnginePitchHz(0));
+        const float idleRms = snapIdle.engineRms;
+        st.engines[0].spool01 = 1.0f;
+        ss.updateFrameState(st, 0.05f);
+        AudioChannelSnapshot snapFull{};
+        for (int b = 0; b < 16; ++b) snapFull = ss.renderMixBlock(buf.data(), SoundSystem::kBufferFrames);
+        const float fullFireHz = static_cast<float>(ss.getActiveEnginePitchHz(0));
+        const float fullRms = snapFull.engineRms;
+        ss.shutdown();
+        const bool ok = initOk && idleFireHz > 20.0f && idleFireHz < 26.0f && fullFireHz > 74.0f && fullFireHz < 86.0f &&
+                        fullFireHz > idleFireHz * 3.0f && idleRms > 0.005f && fullRms > idleRms * 1.3f;
+        log.record("C172-21-PistonAudio", ok,
+                   "firing frequency idle " + std::to_string(static_cast<int>(idleFireHz)) + " Hz -> full " +
+                       std::to_string(static_cast<int>(fullFireHz)) + " Hz; engine channel level " +
+                       std::to_string(idleRms) + " -> " + std::to_string(fullRms) + " (piston synthesis, no turbine whine)");
+    }
+
+    std::cout << "==================== CESSNA 172 VERIFY SUMMARY: " << log.passed << " PASSED, " << log.failed
+              << " FAILED ====================\n\n";
+    return log.failed == 0;
+}
+
+// Cross-aircraft autopilot / landing regression (--verify-aircraft <id>). Runs the same
+// profile on one catalog airframe: takeoff on HAAB 07R, climb, level cruise, autopilot
+// disengage / re-engage, ILS approach, touchdown, gear integrity and braking rollout.
+// Speeds and climb rates scale with the aircraft stall speed so slow (Cessna 172) and fast
+// (F-16C) types stay inside their own envelopes. An aircraft whose catalog spec has no
+// autopilot / autothrottle / ILS (Cessna 172) must refuse autopilot engagement and flies the
+// same profile with the manual control law below. The A320neo results are unchanged by this
+// function; runA320Verification() stays the A320-specific gate.
+bool runAircraftRegression(const std::string& id, Terrain& terrain, City& city) {
+    AuditLog log;
+    std::cout << "\n==================== CROSS-AIRCRAFT REGRESSION: " << id << " ====================\n";
+    const AircraftEntry* entry = AircraftCatalog::find(id);
+    if (!entry || !entry->modelAvailable) {
+        std::cerr << "[Regression] Aircraft '" << id << "' not found or model missing.\n";
+        return false;
+    }
+    const AircraftSpec spec = entry->spec;
+    const bool hasAp = spec.autopilot && spec.autothrottle && spec.ils;
+    const float stallMps = std::max(spec.stallSpeedMps, 15.0f);
+    const float stallKts = stallMps * 1.94384f;
+    const float vRotMps = std::clamp(stallMps * 1.35f, 30.0f, 95.0f);
+    const float vCruiseKts = std::clamp(stallMps * 3.7f, 65.0f, std::min(330.0f, spec.maxSpeedMps * 1.94384f * 0.80f));
+    const float vAppKts = std::clamp(stallMps *2.55f, 60.0f, 160.0f);
+    const float vAppMps = vAppKts / 1.94384f;
+    const float vClimbFpm = std::clamp(stallMps * 75.0f, 1200.0f, 2800.0f);
+    const float cruiseAltFt = (stallMps < 30.0f) ? 3000.0f : 2500.0f;
+    const float cruiseAltM = cruiseAltFt * 0.3048f;
+    const float vAppStartMps = std::clamp(vAppMps * 1.35f, 30.0f, 110.0f);
+    const std::string tag = "REG-" + spec.id + "-";
+
+    const float rwYFallback = terrain.getHeightAt(1800.0, -240.0) + 0.10f;
+    terrain.update(1800.0, -300.0, glm::vec3(1.0f, 0.0f, 0.0f), true);
+    city.update(1800.0, -300.0, glm::vec3(1.0f, 0.0f, 0.0f), terrain, 0.0f, true);
+    const RunwayDescriptor haabRw = city.queryNearestRunway(2000.0, -240.0, terrain);
+    const float rwY = haabRw.valid ? haabRw.surfaceY : rwYFallback;
+
+    auto wrap360Deg = [](float deg) {
+        float r = std::fmod(deg, 360.0f);
+        if (r < 0.0f) r += 360.0f;
+        return r;
+    };
+    auto wrap180Deg = [&](float deg) {
+        const float r = wrap360Deg(deg);
+        return (r > 180.0f) ? r - 360.0f : r;
+    };
+
+    // Manual control law (same shape as Autopilot::computeControl) for manual flying.
+    auto manualLaw = [&](const Aircraft& p, float desiredHdgDeg, float cmdVsMps, float targetSpeedMps,
+                        float feedForward) {
+        FlightControlInput out;
+        const float speedMps = std::max(28.0f, p.getSpeed());
+        const float hdgErrDeg = wrap180Deg(desiredHdgDeg - p.getHeadingDegrees());
+        const float targetRoll = std::clamp(hdgErrDeg * 0.95f, -18.0f, 18.0f);
+        out.roll = std::clamp((targetRoll - p.getRollDegrees()) * 0.036f -
+                                  glm::degrees(p.getRollRate()) * 0.012f, -0.65f, 0.65f);
+        const float rollRad = glm::radians(p.getRollDegrees());
+        out.yaw = std::clamp(0.60f * (-std::sin(rollRad) * 0.42f) +
+                                 0.40f * (-std::clamp(hdgErrDeg * 0.012f, -0.35f, 0.35f)) -
+                                 p.getEngineAsymmetryYawBias() * 0.08f, -0.65f, 0.65f);
+        const float sinRatio = std::clamp(cmdVsMps / speedMps, -0.36f, 0.36f);
+        const float targetPitch = std::clamp(glm::degrees(std::asin(sinRatio)), -12.0f, 16.0f);
+        const float vsErr = cmdVsMps - p.getVelocity().y;
+        out.pitch = std::clamp((targetPitch - p.getPitchDegrees()) * 0.075f + vsErr * 0.024f -
+                                   glm::degrees(p.getPitchRate()) * 0.012f, -0.65f, 0.65f);
+        out.throttle = (targetSpeedMps <= 0.0f)
+                           ? 1.0f
+                           : std::clamp(feedForward + (targetSpeedMps - p.getSpeed()) * 0.10f, -1.0f, 1.0f);
+        return out;
+    };
+
+    // ---- Phase A: takeoff, climb, cruise, autopilot engagement / disengagement ----
+    bool lifted = false, gearUpOk = false, climbOk = false, cruiseOk = false, apCycleOk = false;
+    float liftoffSpd = 0.0f, takeoffHp = 0.0f;
+    float peakClimbFpm = 0.0f, climbGain = 0.0f;
+    float maxAltErr = 0.0f, minSpdKts = 999.0f, maxSpdKts = 0.0f;
+    bool apEngagedClimb = false, apEngagedCruise = false;
+    {
+        terrain.update(1600.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), true);
+        city.update(1600.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), terrain, 0.0f, true);
+        Aircraft p;
+        DamageSystem d;
+        Autopilot ap;
+        p.applySpec(spec, true);
+        p.resetEnginesAndFuel(true, 0.97f);
+        p.setGearDown(true, true);
+        p.setFlapNotch(1, true, true);
+        p.setParkingBrake(false);
+        p.setSpeed(0.0f, false);
+        p.setOrientation(glm::angleAxis(-glm::radians(90.0f), glm::vec3(0.0f, 1.0f, 0.0f)));
+        p.setPosition(glm::dvec3(1225.0, static_cast<double>(rwY) + 1.12, -240.0));
+        d.markParkedOnGround();
+        bool gearCmdUp = false;
+        float hGround = -1.0f;
+        // Start the rotation earlier on slow-pitching airframes (737: 13 deg/s vs A320: 17 deg/s)
+        // so that wheels-off still happens at about Vr.
+        const float vRotStart = vRotMps * std::clamp(0.70f * (17.0f / std::max(8.0f, spec.pitchRateDegPerSec)), 0.62f, 0.85f);
+        for (int i = 0; i < 1600; ++i) {
+            const glm::dvec3 pos = p.getWorldPosition();
+            FlightControlInput in;
+            in.throttle = 1.0f;
+            if (p.getSpeed() >= vRotStart) {
+                // Rotate and hold ~11 deg pitch with the same pitch law the autopilot uses
+                // (sinRatio = 0.19 -> 11 deg): no pitch overshoot and no tail strike. The
+                // rotation starts a little before Vr because the nose takes ~0.5 s to come up
+                // while the aircraft still accelerates, so wheels-off happens at about Vr.
+                in = manualLaw(p, 90.0f, 0.19f * p.getSpeed(), 0.0f, 1.0f);
+            }
+            if (d.isGrounded()) {
+                const float zCorr = std::clamp(static_cast<float>(-240.0 - pos.z) * 0.35f, -8.0f, 8.0f);
+                const float err = signedHeadingErrorDeg(90.0f + zCorr, p.getHeadingDegrees());
+                in.yaw = std::clamp(-err * 0.05f, -0.45f, 0.45f);
+            }
+            p.update(in, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            d.processFrame(col, p, true, 0.05f);
+            terrain.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), false);
+            city.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), terrain, 0.05f, false);
+            if (d.isCrashed()) break;
+            // Height above the runway surface datum. hGround is the settled ground-roll height
+            // (gear compression on the runway); the aircraft has lifted off when it is 1 m above it.
+            const float hAboveRwy = static_cast<float>(p.getPosition().y) - rwY;
+            if (hGround < 0.0f) hGround = hAboveRwy;
+            if (!lifted && hAboveRwy > hGround + 1.0f) {
+                lifted = true;
+                liftoffSpd = p.getSpeed();
+            }
+            if (lifted && !gearCmdUp && spec.retractableGear && hAboveRwy > hGround + 6.0f) {
+                p.toggleGear(); // positive climb: gear up
+                gearCmdUp = true;
+            }
+            if (lifted && hAboveRwy > hGround + 12.0f) break;
+        }
+        takeoffHp = d.getHealthPercent();
+        log.record(tag + "01-Takeoff",
+                   lifted && !d.isCrashed() && takeoffHp >= 99.0f &&
+                       liftoffSpd >= vRotMps * 0.85f && liftoffSpd <= vRotMps * 1.25f,
+                   "rotate target " + std::to_string(static_cast<int>(vRotMps * 1.94384f)) + " kt; liftoff at " +
+                       std::to_string(static_cast<int>(liftoffSpd * 1.94384f)) + " kt (" +
+                       std::to_string(static_cast<int>(liftoffSpd)) + " m/s), HP=" +
+                       std::to_string(static_cast<int>(takeoffHp)));
+
+        // Flaps up; the retractable gear continues up during the AP climb below.
+        p.setFlapNotch(0, false, false);
+
+        ap.reset(p);
+        if (hasAp) {
+            ap.setMaster(true, p);
+            ap.toggleSpeedHold(p);
+            ap.setTargetSpeedKts(vCruiseKts);
+            ap.setTargetHeadingDeg(90.0f);
+            ap.toggleVerticalSpeedHold();
+            ap.setTargetVsFpm(vClimbFpm);
+        }
+        const float climbStartAlt = static_cast<float>(p.getPosition().y);
+        bool ad = false, ae = false;
+        for (int i = 0; i < 5000; ++i) {
+            const float pAgl = static_cast<float>(p.getPosition().y) -
+                               static_cast<float>(terrain.getHeightAt(p.getWorldPosition().x, p.getWorldPosition().z));
+            FlightControlInput cmd;
+            if (hasAp) {
+                cmd = ap.update(p, FlightControlInput{}, d, true, d.isGrounded(), pAgl, ApGuidanceSignals{}, 0.05f, ad, ae);
+            } else {
+                const float altM = static_cast<float>(p.getPosition().y);
+                const float vsCmd = std::clamp((cruiseAltM - altM) * 0.08f, -2.0f, vClimbFpm / 196.8504f);
+                cmd = manualLaw(p, 90.0f, vsCmd, 0.0f, 1.0f);
+            }
+            p.update(cmd, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            d.processFrame(col, p, true, 0.05f);
+            terrain.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), false);
+            city.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), terrain, 0.05f, false);
+            if (d.isCrashed()) break;
+            peakClimbFpm = std::max(peakClimbFpm, p.getVelocity().y * 196.8504f);
+            if (static_cast<float>(p.getPosition().y) >= cruiseAltM - 12.0f) break;
+        }
+        climbGain = static_cast<float>(p.getPosition().y) - climbStartAlt;
+        gearUpOk = spec.retractableGear ? (p.getGearDeploymentState() == GearDeploymentState::Up) : p.isGearDown();
+        apEngagedClimb = hasAp ? ap.isEngaged() : true;
+        climbOk = lifted && !d.isCrashed() && gearUpOk && apEngagedClimb && climbGain > 300.0f &&
+                  static_cast<float>(p.getPosition().y) >= cruiseAltM - 60.0f;
+        log.record(tag + "02-Climb", climbOk,
+                   std::string(hasAp ? "AP VS " : "manual ") + std::to_string(static_cast<int>(vClimbFpm)) + " fpm to " +
+                       std::to_string(static_cast<int>(cruiseAltFt)) + " ft: gain " + std::to_string(static_cast<int>(climbGain)) +
+                       " m, peak " + std::to_string(static_cast<int>(peakClimbFpm)) + " fpm, gear up=" +
+                       std::to_string(gearUpOk) + " (retractable=" + std::to_string(spec.retractableGear) + "), AP engaged=" +
+                       std::to_string(apEngagedClimb));
+
+        // Level cruise at the scaled speed for 30 s
+        if (hasAp) {
+            ap.toggleAltitudeHold(p);
+            ap.setTargetAltitudeFt(cruiseAltFt);
+            ap.setTargetSpeedKts(vCruiseKts);
+        }
+        for (int i = 0; i < 600; ++i) {
+            const float pAgl = static_cast<float>(p.getPosition().y) -
+                               static_cast<float>(terrain.getHeightAt(p.getWorldPosition().x, p.getWorldPosition().z));
+            FlightControlInput cmd;
+            if (hasAp) {
+                cmd = ap.update(p, FlightControlInput{}, d, true, d.isGrounded(), pAgl, ApGuidanceSignals{}, 0.05f, ad, ae);
+            } else {
+                const float altM = static_cast<float>(p.getPosition().y);
+                const float vsCmd = std::clamp((cruiseAltM - altM) * 0.25f, -3.0f, 3.0f);
+                cmd = manualLaw(p, 90.0f, vsCmd, vCruiseKts / 1.94384f, 0.30f);
+            }
+            p.update(cmd, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            d.processFrame(col, p, true, 0.05f);
+            terrain.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), false);
+            city.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), terrain, 0.05f, false);
+            if (d.isCrashed()) break;
+            if (i > 250) {
+                maxAltErr = std::max(maxAltErr, std::abs(static_cast<float>(p.getPosition().y) * 3.28084f - cruiseAltFt));
+                const float kts = p.getSpeed() * 1.94384f;
+                minSpdKts = std::min(minSpdKts, kts);
+                maxSpdKts = std::max(maxSpdKts, kts);
+            }
+        }
+        apEngagedCruise = hasAp ? ap.isEngaged() : true;
+        cruiseOk = apEngagedCruise && !d.isCrashed() && maxAltErr < 90.0f &&
+                   minSpdKts > vCruiseKts * 0.85f && maxSpdKts < vCruiseKts * 1.15f;
+        log.record(tag + "03-Cruise", cruiseOk,
+                   std::to_string(static_cast<int>(cruiseAltFt)) + " ft / " + std::to_string(static_cast<int>(vCruiseKts)) +
+                       " kt for 30 s: max alt error " + std::to_string(static_cast<int>(maxAltErr)) + " ft, speed " +
+                       std::to_string(static_cast<int>(minSpdKts)) + "-" + std::to_string(static_cast<int>(maxSpdKts)) +
+                       " kt, AP engaged=" + std::to_string(apEngagedCruise));
+
+        // Autopilot engagement / disengagement cycle
+        if (hasAp) {
+            const bool engagedBefore = ap.isEngaged();
+            ap.setMaster(false, p, "REGRESSION DISCONNECT");
+            const bool offOk = !ap.isEngaged();
+            for (int i = 0; i < 40; ++i) {
+                const float altM = static_cast<float>(p.getPosition().y);
+                const float vsCmd = std::clamp((cruiseAltM - altM) * 0.25f, -3.0f, 3.0f);
+                const FlightControlInput cmd = manualLaw(p, 90.0f, vsCmd, vCruiseKts / 1.94384f, 0.30f);
+                p.update(cmd, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+                const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+                d.processFrame(col, p, true, 0.05f);
+            }
+            const float manualAltFt = static_cast<float>(p.getPosition().y) * 3.28084f;
+            const bool onAgain = ap.toggleMaster(p, true);
+            const bool reOk = ap.isEngaged();
+            apCycleOk = engagedBefore && offOk && onAgain && reOk && !d.isCrashed();
+            log.record(tag + "04-ApCycle", apCycleOk,
+                       "engaged before=" + std::to_string(engagedBefore) + ", disengaged=" + std::to_string(offOk) +
+                           ", manual 2 s at " + std::to_string(static_cast<int>(manualAltFt)) + " ft, re-engaged=" +
+                           std::to_string(onAgain) + "/" + std::to_string(reOk));
+        } else {
+            const bool m1 = ap.toggleMaster(p, true);
+            ap.setMaster(true, p);
+            ap.toggleSpeedHold(p);
+            apCycleOk = (!m1 && !ap.isEngaged() && !ap.getState().speedHold && !d.isCrashed());
+            log.record(tag + "04-ApCycle", apCycleOk,
+                       std::string("spec autopilot=") + std::to_string(spec.autopilot) + " autothrottle=" +
+                           std::to_string(spec.autothrottle) + " ils=" + std::to_string(spec.ils) +
+                           ": toggleMaster refused=" + std::to_string(!m1) + ", master=" + std::to_string(ap.isEngaged()) +
+                           ", speedHold=" + std::to_string(ap.getState().speedHold));
+        }
+    }
+
+    // ---- Phase B: approach, touchdown, gear integrity, rollout ----
+    {
+        terrain.update(1000.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), true);
+        city.update(1000.0, -240.0, glm::vec3(1.0f, 0.0f, 0.0f), terrain, 0.0f, true);
+        Aircraft p;
+        DamageSystem d;
+        Autopilot ap;
+        IlsSystem ils;
+        p.applySpec(spec, true);
+        p.resetEnginesAndFuel(true, 0.70f);
+        p.setGearDown(!spec.retractableGear, true);
+        p.setFlapNotch(0, true, true);
+        p.setOrientation(glm::angleAxis(-glm::radians(76.0f), glm::vec3(0.0f, 1.0f, 0.0f)));
+        const float appStartX = -1100.0f;
+        const float appStartY = rwY + (1510.0f - appStartX) * std::tan(glm::radians(3.0f)) + 6.0f;
+        p.setPosition(glm::dvec3(static_cast<double>(appStartX), static_cast<double>(appStartY), -330.0));
+        p.setSpeed(vAppStartMps, true);
+        ils.setPreset(1); // HAAB 07R
+        ils.update(p, terrain, city, appStartY - rwY);
+        ap.reset(p);
+        bool armed = true;
+        if (hasAp) {
+            ap.setMaster(true, p);
+            ap.toggleSpeedHold(p);
+            ap.setTargetSpeedKts(vAppKts);
+            armed = ap.toggleApproachMode(ils.buildIlsGuidance().ilsLocValid);
+        }
+        bool locCaptured = false, gsCaptured = false, flapsFull = false, gearDown = false;
+        bool touchdown = false, discOnTouch = false, flareRec = false;
+        float touchZ = 0.0f, touchSpdKts = 0.0f, touchSinkMps = 0.0f;
+        float flareSpdKts = 0.0f, flareSinkMps = 0.0f, flareOffsetM = 0.0f, flareRollDeg = 0.0f;
+        GearStatus gearAtTouch = GearStatus::Intact;
+        float hpAtTouch = 100.0f;
+        for (int i = 0; i < 2600; ++i) {
+            const float dt = 0.05f;
+            const float curAgl = static_cast<float>(p.getPosition().y) - rwY;
+            ils.update(p, terrain, city, curAgl);
+            const IlsTelemetry& it = ils.getTelemetry();
+            const ApGuidanceSignals guid = ils.buildIlsGuidance();
+            if (it.locCaptured) locCaptured = true;
+            if (it.gsCaptured) gsCaptured = true;
+            if (!flareRec && i > 5 && curAgl < 9.0f) {
+                flareRec = true;
+                flareSpdKts = p.getSpeed() * 1.94384f;
+                flareSinkMps = p.getVelocity().y;
+                flareOffsetM = static_cast<float>(p.getWorldPosition().z + 240.0);
+                flareRollDeg = p.getRollDegrees();
+            }
+            if (p.getFlapNotch() < 1 && p.getSpeed() <= Aircraft::getFlapMaxSafeSpeedMps(1)) p.stepFlaps(+1);
+            if (p.getFlapNotch() < 2 && p.getSpeed() <= Aircraft::getFlapMaxSafeSpeedMps(2)) p.stepFlaps(+1);
+            if (p.getFlapNotch() < 3 && p.getSpeed() <= Aircraft::getFlapMaxSafeSpeedMps(3)) p.stepFlaps(+1);
+            if (p.getFlapNotch() == 3 && std::abs(p.getFlapAngleDegrees() - 30.0f) < 0.6f) flapsFull = true;
+            if (spec.retractableGear && !p.isGearCommandedDown() && curAgl < 115.0f) p.toggleGear();
+            if (p.getGearDeploymentState() == GearDeploymentState::Down) gearDown = true;
+            FlightControlInput cmd;
+            bool disc = false, emerg = false;
+            if (hasAp) {
+                cmd = ap.update(p, FlightControlInput{}, d, true, d.isGrounded(), curAgl, guid, dt, disc, emerg);
+            } else {
+                // Manual final: localizer beam steering + geometric 3 deg path + speed control
+                const float spdMps = std::max(20.0f, p.getSpeed());
+                const float hdgCmd = wrap360Deg(guid.ilsCourseDeg +
+                                                std::clamp(guid.ilsLocDevDots * 24.0f, -25.0f, 25.0f));
+                const float geomAlt = rwY + static_cast<float>((1510.0 - p.getWorldPosition().x) * 0.05241);
+                float vsCmd;
+                if (curAgl < 9.0f) {
+                    vsCmd = std::clamp(-0.022f * spdMps, -3.2f, -0.45f);
+                } else {
+                    vsCmd = std::clamp(-spdMps * 0.05241f + (geomAlt - static_cast<float>(p.getPosition().y)) * 0.22f,
+                                       -7.0f, 1.0f);
+                }
+                const float vTgt = (curAgl < 9.0f) ? std::max(stallMps * 1.05f, vAppMps * 0.85f) : vAppMps;
+                cmd = manualLaw(p, hdgCmd, vsCmd, vTgt, 0.32f);
+            }
+            p.update(cmd, dt, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            d.processFrame(col, p, true, dt);
+            terrain.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), false);
+            city.update(p.getWorldPosition().x, p.getWorldPosition().z, p.getForward(), terrain, dt, false);
+            if (d.isCrashed()) break;
+            if (d.isGrounded() && i > 10) {
+                touchdown = true;
+                touchZ = static_cast<float>(p.getWorldPosition().z);
+                touchSpdKts = d.getTouchdownSpeedKts();
+                touchSinkMps = col.verticalSinkRate;
+                gearAtTouch = d.getGearStatus();
+                hpAtTouch = d.getHealthPercent();
+                const float postAgl = col.aglAltitude;
+                if (hasAp) {
+                    ap.update(p, FlightControlInput{}, d, true, d.isGrounded(), postAgl, guid, dt, disc, emerg);
+                    discOnTouch = (disc || !ap.isEngaged());
+                } else {
+                    discOnTouch = true; // manual flight: pilot already has control
+                }
+                break;
+            }
+        }
+        const LandingOutcome touchOutcome = d.getLandingOutcome();
+        log.record(tag + "05-Approach",
+                   armed && locCaptured && gsCaptured && flapsFull && gearDown && !d.isCrashed(),
+                   std::string(hasAp ? "APPR" : "manual final (no ILS spec)") + ": armed=" + std::to_string(armed) +
+                       " LOC=" + std::to_string(locCaptured) + " GS=" + std::to_string(gsCaptured) +
+                       " flaps30=" + std::to_string(flapsFull) + " gearDown=" + std::to_string(gearDown));
+        log.record(tag + "06-Touchdown",
+                   touchdown && discOnTouch && touchOutcome == LandingOutcome::SuccessfulRunwayLanding &&
+                       std::abs(touchZ + 240.0f) < 25.0f,
+                   std::string(hasAp ? "AP autoland" : "manual flare") + ": touchdown z=" +
+                       std::to_string(static_cast<int>(touchZ)) + " (centerline -240), sink " +
+                       std::to_string(touchSinkMps) + " m/s, outcome=" + std::to_string(static_cast<int>(touchOutcome)) +
+                       " (1=success), AP disconnect on touchdown=" + std::to_string(discOnTouch) +
+                       "; flare@9m: spd " + std::to_string(static_cast<int>(flareSpdKts)) + " kt, sink " +
+                       std::to_string(flareSinkMps) + " m/s, offset " + std::to_string(flareOffsetM) + " m, roll " +
+                       std::to_string(flareRollDeg) + " deg");
+        log.record(tag + "07-TouchdownSpeed",
+                   touchdown && touchSpdKts >= stallKts * 1.03f && touchSpdKts <= vAppKts * 1.20f,
+                   "touchdown " + std::to_string(static_cast<int>(touchSpdKts)) + " kt; stall " +
+                       std::to_string(static_cast<int>(stallKts)) + " kt; VAPP target " + std::to_string(static_cast<int>(vAppKts)) +
+                       " kt; allowed " + std::to_string(static_cast<int>(stallKts * 1.03f)) + "-" +
+                       std::to_string(static_cast<int>(vAppKts * 1.20f)) + " kt");
+
+        // Rollout braking, engine shutdown and parked stability check
+        bool stoppedOnRunway = false;
+        float preBrakeSpeed = 0.0f;
+        for (int i = 0; i < 600; ++i) {
+            FlightControlInput brk;
+            brk.throttle = (p.getThrottle() > 0.0f) ? -1.0f : 0.0f;
+            brk.brake = 1.0f;
+            p.update(brk, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            d.processFrame(col, p, true, 0.05f);
+            if (preBrakeSpeed == 0.0f && p.getSpeed() > 0.0f) preBrakeSpeed = p.getSpeed();
+            if (p.isGroundStopped() && p.getSpeed() == 0.0f && col.surfaceType == SurfaceType::AirportRunway) {
+                stoppedOnRunway = true;
+                break;
+            }
+        }
+        p.commandEngineShutdown(-1);
+        bool parkedSafe = true;
+        for (int i = 0; i < 90; ++i) {
+            p.update(FlightControlInput{}, 0.05f, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f, d.getFlightModifiers());
+            const CollisionResult col = Collision::resolveWorldCollision(p, terrain, city, true);
+            if (col.verticalSinkRate > 0.25f || p.getSpeed() > 0.001f) parkedSafe = false;
+            d.processFrame(col, p, true, 0.05f);
+        }
+        bool off = true;
+        for (int e = 0; e < spec.engineCount; ++e) off = off && p.getEngine(e).state == EngineLifecycleState::Off;
+        log.record(tag + "08-GearIntegrity",
+                   touchdown && gearAtTouch == GearStatus::Intact && d.getGearStatus() == GearStatus::Intact &&
+                       !d.isCrashed() && hpAtTouch >= 99.0f && d.getHealthPercent() >= 99.0f,
+                   "gear at touchdown=" + std::to_string(static_cast<int>(gearAtTouch)) + " (0=intact), gear at stop=" +
+                       std::to_string(static_cast<int>(d.getGearStatus())) + ", HP at touchdown " +
+                       std::to_string(static_cast<int>(hpAtTouch)) + "%, HP at stop " +
+                       std::to_string(static_cast<int>(d.getHealthPercent())) + "%, crashed=" + std::to_string(d.isCrashed()) +
+                       ", cause='" + d.getCrashReason() + "'");
+        log.record(tag + "09-Rollout",
+                   touchdown && stoppedOnRunway && parkedSafe && off && p.getFuelFlowKgPerHr() < 0.01f &&
+                       d.getLandingOutcome() == LandingOutcome::SuccessfulRunwayLanding,
+                   "braked " + std::to_string(static_cast<int>(preBrakeSpeed)) + " m/s to 0 on RWY 07R (steps ok=" +
+                       std::to_string(stoppedOnRunway) + "), parked stable=" + std::to_string(parkedSafe) +
+                       ", engines off=" + std::to_string(off) + ", outcome=" +
+                       std::to_string(static_cast<int>(d.getLandingOutcome())));
+    }
+
+    std::cout << "==================== REGRESSION SUMMARY [" << spec.id << "]: " << log.passed << " PASSED, "
+              << log.failed << " FAILED ====================\n\n";
+    return log.failed == 0;
+}
+
 bool runHardwareBenchmark(BenchmarkRenderContext& ctx, int framesPerStage) {
     if (!ctx.window || !ctx.terrain || !ctx.city || !ctx.aircraft || !ctx.camera ||
         !ctx.lighting || !ctx.weather || !ctx.hud || !ctx.skybox || !ctx.shadowMap ||
@@ -1671,7 +3417,7 @@ bool runHardwareBenchmark(BenchmarkRenderContext& ctx, int framesPerStage) {
                     const Shader& shT = ctx.shadowMap->getTerrainShader();
                     shT.use();
                     shT.setMat4("uLightViewProj", lightVP);
-                    ctx.terrain->renderShadowCascade(shT, camWorld, lightVP);
+                    ctx.terrain->renderShadowCascade(shT, camWorld, lightVP, c >= 1);
                     ctx.city->renderShadowCascade(ctx.shadowMap->getCityShader(), camWorld, lightVP,
                                                   ctx.shadowMap->getCascadeRadius(c), c, simTime);
                     if (c == 0) {
